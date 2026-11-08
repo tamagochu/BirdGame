@@ -1,3 +1,9 @@
+--!nolint LocalShadow
+-- BirdFlight.client.lua (LocalScript)
+-- Press F to take off. The bird steers toward where the camera looks.
+-- Sections: services, tuning, state, input, math helpers, steering, speed, flight objects,
+--           take off / land, per-frame step, HUD, character lifecycle.
+
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
@@ -7,68 +13,94 @@ local ContextActionService = game:GetService("ContextActionService")
 local player = Players.LocalPlayer
 local camera = workspace.CurrentCamera
 
+--------------------------------------------------------------------------------
 -- Tuning
+--------------------------------------------------------------------------------
+
+-- Keys (gamepad / touch equivalents are bound in the input section)
 local TOGGLE_KEY = Enum.KeyCode.F
 local FREELOOK_KEY = Enum.KeyCode.C -- hold to look around without steering the bird
 
+-- Speed
 local CRUISE_SPEED = 40      -- normal glide speed
-local BOOST_SPEED = 60       -- speed while holding Shift
+local BOOST_SPEED = 60       -- speed while boosting
 local MIN_SPEED = 20         -- slowest the bird can glide (while not braking)
 local MAX_SPEED = 140
-local GRAVITY_ACCEL = 35  -- acceleration (studs/s^2) along the flight path when diving straight down; climbing slows you by the same rule
+local GRAVITY_ACCEL = 35     -- acceleration (studs/s^2) along the flight path when diving straight down; climbing slows you by the same rule
 local DIVE_TERMINAL_SPEED = 140 -- terminal velocity of a straight vertical dive (shallower dives top out lower)
-local ACCEL = 0.5              -- how quickly speed approaches the cruise/boost speed
-local BRAKE_ACCEL = 2        -- how quickly LCtrl stops you
+local ACCEL = 0.5            -- how quickly speed approaches the cruise/boost speed
+local BRAKE_ACCEL = 2        -- how quickly braking stops you
 
+-- Steering
 local TURN_RESPONSE = 4      -- how strongly the bird turns toward the camera (higher = snappier)
 local MAX_PITCH_RATE = math.rad(110) -- fastest the bird can pitch (rad/s); a half loop takes about 180/110 s
 local MAX_YAW_RATE = math.rad(90)    -- fastest the bird can yaw (rad/s)
-local LOOP_THRESHOLD = math.rad(110) -- if the camera target is more than this far BELOW the nose, the bird pulls through the loop (back to the ground) instead of pushing over
-local LOOP_MODE_ANGLE = math.rad(60) -- camera more than this above/below the nose (fading out over 30 more degrees) is handled by loop-style steering, not a plain turn
 local MIN_TURN_AUTHORITY = 0.5       -- turning is sluggish at low speed (stall feel): authority = speed/CRUISE_SPEED, never below this
+local SIDE_STEER_ANGLE = math.rad(70) -- how far A/D (left stick / thumbstick) swing the heading
+
+-- Loops. A loop only starts when the camera faces the OPPOSITE way (heading) AND is well above or
+-- below the nose. Anything else is a plain turn or push-over, so flying up and down while looking
+-- the same way never loops.
+local LOOP_HEADING_ANGLE = math.rad(110)   -- camera heading must differ from the bird's heading by more than this...
+local LOOP_ELEVATION_ANGLE = math.rad(60)  -- ...and the camera must be this far above/below the nose (otherwise it's a flat U-turn)
+local LOOP_EXIT_ANGLE = math.rad(40)       -- the loop ends once the nose is this close to the camera target
+local LOOP_CANCEL_ANGLE = math.rad(60)     -- ...or if the camera heading comes back to within this of the heading the loop started in
+local LOOP_PULL_THRESHOLD = math.rad(110)  -- during a loop, a target more than this far below the nose is reached by pulling through, not pushing over
+
+-- Leveling and banking
 local LEVEL_RESPONSE = 2             -- how quickly the wings level out after turning/looping
 local MAX_ROLL_RECOVER_RATE = math.rad(200) -- fastest the bird rolls back feet-down after a loop (rad/s)
 local INVERTED_HOLD_ERROR = math.rad(45)    -- the bird may stay upside down only while it is still pulling through a turn this far from its target
-local SIDE_STEER_ANGLE = math.rad(70) -- how far A/D swing the heading
 local MAX_BANK = math.rad(30)
+local BANK_PER_TURN_RATE = 0.6       -- radians of bank per (rad/s) of turning; raise for more lean
 
+-- Camera
 local NORMAL_FOV = 70
 local BOOST_FOV = 85
 local FOV_RETURN_TIME = 0.8   -- seconds for the FOV to ease back to normal after landing
 
+-- Takeoff and landing
 local GROUND_CHECK_DIST = 4   -- how far below the bird counts as "ground" (raise if it doesn't land, lower if it lands too early)
 local TAKEOFF_GRACE = 1.5     -- seconds after pressing F before landing is checked (must cover the slow takeoff climb)
-local TAKEOFF_PITCH = 0.5      -- minimum upward pitch of the takeoff direction
-local TAKEOFF_FORWARD_TIME = 1.0 -- seconds after takeoff during which the camera can't pull the bird below the horizon (so looking down at takeoff flies forward first instead of somersaulting)
-local TAKEOFF_START_SPEED = 8  -- speed right when pressing F
-local TAKEOFF_RAMP_TIME = 0.5  -- seconds to accelerate from the start speed up to cruise speed
-local BANK_PER_TURN_RATE = 0.6 -- radians of bank per (rad/s) of turning; raise for more lean
+local TAKEOFF_PITCH = 0.5     -- minimum upward pitch of the takeoff direction
+local TAKEOFF_FORWARD_TIME = 1.0 -- seconds after takeoff during which the camera can't pull the bird below the horizon
+local TAKEOFF_START_SPEED = 8 -- speed right when pressing F
+local TAKEOFF_RAMP_TIME = 0.5 -- seconds to accelerate from the start speed up to cruise speed
+local SKID_TIME = 0.6         -- seconds the bird slides after landing
+local SKID_SPEED_FACTOR = 0.5 -- fraction of landing speed kept as skid speed (raise for a longer skid)
 
-local SKID_TIME = 0.6          -- seconds the bird slides after landing
-local SKID_SPEED_FACTOR = 0.5  -- fraction of landing speed kept as skid speed (raise for a longer skid)
+local SEA_LEVEL = 0           -- world Y that counts as height 0 on the HUD (set to your water level's Y)
 
-local SEA_LEVEL = 0        -- world Y that counts as height 0 on the HUD (set to your water level's Y)
+--------------------------------------------------------------------------------
+-- State
+--------------------------------------------------------------------------------
 
 local flying = false
 local humanoid, root
 local attachment, linearVelocity, alignOrientation, updateConn
-local currentDir = Vector3.new(0, 0, -1)
-local orient = CFrame.identity -- the bird's full 3D attitude (rotation only)
+local skidConn, fovTween
+
+local orient = CFrame.identity               -- the bird's full 3D attitude (rotation only)
+local currentDir = Vector3.new(0, 0, -1)     -- orient.LookVector
 local speed = 0
 local bank = 0
 local flightStartTime = 0
-local takeoffFlat = Vector3.new(0, 0, -1) -- horizontal heading chosen at takeoff
-local lockedLook -- heading the bird keeps steering toward while free-look is held
+local takeoffFlat = Vector3.new(0, 0, -1)    -- horizontal heading chosen at takeoff
+local birdHeading = Vector3.new(0, 0, -1)    -- last reliable horizontal heading of the nose
+local lockedLook                             -- heading kept while free-look is held
+local loopCommitted = false                  -- true from the start of a loop until it is done
+local loopStartHeading = Vector3.new(0, 0, -1)
+
 local rayParams = RaycastParams.new()
 rayParams.FilterType = Enum.RaycastFilterType.Exclude
 
-local skidConn
-local fovTween
+--------------------------------------------------------------------------------
+-- Input
+-- Keyboard, gamepad and touch buttons all go through ContextActionService and write into
+-- inputState; the flight loop only reads inputState. A/D swing comes from the default PlayerModule
+-- move vector, so it works the same on keyboard (A/D), gamepad (left stick) and mobile (thumbstick).
+--------------------------------------------------------------------------------
 
--- Input: keyboard, gamepad and touch buttons all go through ContextActionService and write
--- into inputState; the flight loop only reads inputState (no direct key polling for actions).
--- A/D swing comes from the default PlayerModule move vector, so it works the same on keyboard
--- (A/D), gamepad (left stick) and mobile (left thumbstick).
 local TAKEOFF_ACTION = "BirdTakeoff"
 local BOOST_ACTION = "BirdBoost"
 local BRAKE_ACTION = "BirdBrake"
@@ -151,96 +183,192 @@ local function bindFlightActions()
 	configureButton(FREELOOK_ACTION, "Look", FREELOOK_BUTTON_POS)
 end
 
-local function cancelFovTween()
-	if fovTween then fovTween:Cancel() fovTween = nil end
+--------------------------------------------------------------------------------
+-- Math helpers
+--------------------------------------------------------------------------------
+
+local function clamp01(x)
+	return math.clamp(x, 0, 1)
 end
 
-local function cancelSkid()
-	if skidConn then skidConn:Disconnect() skidConn = nil end
+local function horizontal(v)
+	return Vector3.new(v.X, 0, v.Z)
 end
 
-local function stopFlying(upright)
-	if not flying then return end
-	flying = false
+-- Signed angle between two horizontal unit vectors; positive = b is to the left of a.
+local function signedYawAngle(a, b)
+	return math.atan2(a.Z * b.X - a.X * b.Z, a:Dot(b))
+end
 
-	if updateConn then updateConn:Disconnect() updateConn = nil end
-	for _, obj in {linearVelocity, alignOrientation, attachment} do
-		if obj then obj:Destroy() end
-	end
+local function elevation(v)
+	return math.asin(math.clamp(v.Y, -1, 1))
+end
 
-	-- Ease the FOV back instead of snapping (e.g. when landing while boosting)
-	cancelFovTween()
-	fovTween = TweenService:Create(
-		camera,
-		TweenInfo.new(FOV_RETURN_TIME, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
-		{FieldOfView = NORMAL_FOV}
-	)
-	fovTween:Play()
+--------------------------------------------------------------------------------
+-- Steering
+-- The bird has a full 3D attitude (orient), so it can loop and fly inverted. The error to the
+-- camera target is measured two ways and blended:
+--   * bird frame (own axes): needed for loops, inverted and near-vertical flight
+--   * world frame (heading + elevation): used in normal upright flight, so A/D and looking
+--     backwards while level are just turns and never pitch the bird
+--------------------------------------------------------------------------------
 
-	local skidVelocity = Vector3.zero
-	if upright == true and root then
-		local flat = Vector3.new(currentDir.X, 0, currentDir.Z)
-		-- Horizontal part of the flight velocity, so steeper dives skid less forward but faster descents still carry speed
-		skidVelocity = flat * speed * SKID_SPEED_FACTOR
-		if flat.Magnitude < 0.01 then flat = Vector3.new(0, 0, -1) end
-		root.AssemblyLinearVelocity = skidVelocity
-		root.AssemblyAngularVelocity = Vector3.zero
-		root.CFrame = CFrame.lookAt(root.Position, root.Position + flat.Unit)
-	end
+-- Decides whether a loop is in progress. A loop is only started by a camera that faces the
+-- opposite way (and is well above/below the nose); once started it stays committed (a latch, so
+-- it can't flip-flop at the boundary) until the nose is near the target or the camera turns back.
+local function updateLoopState(targetDir, look0)
+	local targetFlat = horizontal(targetDir)
+	local headingKnown = targetFlat.Magnitude > 0.2 -- looking almost straight up/down has no usable heading
+	local targetHeading = headingKnown and targetFlat.Unit or nil
 
-	if humanoid then humanoid.PlatformStand = false end
-
-	-- Swap the flight controls back to the takeoff control
-	unbindFlightActions()
-	if humanoid and humanoid.Health > 0 then bindTakeoff() end
-
-	-- Skid: slide forward and ease to a stop
-	cancelSkid()
-	if skidVelocity.Magnitude > 0.5 and root then
-		local skidStart = os.clock()
-		skidConn = RunService.Heartbeat:Connect(function()
-			local t = (os.clock() - skidStart) / SKID_TIME
-			if t >= 1 or not root or not root.Parent then
-				cancelSkid()
-				return
+	if not loopCommitted then
+		if targetHeading then
+			local headingDiff = math.abs(signedYawAngle(birdHeading, targetHeading))
+			local elevDiff = math.abs(elevation(targetDir) - elevation(look0))
+			if headingDiff > LOOP_HEADING_ANGLE and elevDiff > LOOP_ELEVATION_ANGLE then
+				loopCommitted = true
+				loopStartHeading = birdHeading
 			end
-			local fade = (1 - t) ^ 2
-			local vel = root.AssemblyLinearVelocity
-			root.AssemblyLinearVelocity = Vector3.new(skidVelocity.X * fade, vel.Y, skidVelocity.Z * fade)
-		end)
+		end
+	else
+		local angleToTarget = math.acos(math.clamp(look0:Dot(targetDir), -1, 1))
+		local backOnCourse = targetHeading ~= nil
+			and math.abs(signedYawAngle(loopStartHeading, targetHeading)) < LOOP_CANCEL_ANGLE
+		if angleToTarget < LOOP_EXIT_ANGLE or backOnCourse then
+			loopCommitted = false
+		end
 	end
 end
 
-function startFlying()
-	if flying or not humanoid or humanoid.Health <= 0 then return end
-	cancelSkid()
-	cancelFovTween()
-	lockedLook = nil
-	flying = true
-	humanoid.PlatformStand = true
-	unbindTakeoff()
-	bindFlightActions()
+-- Rotates `orient` toward targetDir. Returns the yaw rate (rad/s, positive = left) for banking.
+local function updateAttitude(dt, targetDir)
+	local lv = orient:VectorToObjectSpace(targetDir) -- target in bird space: +X right, +Y up, -Z forward
+	local look0, up0 = orient.LookVector, orient.UpVector
+	local lookFlat = horizontal(look0)
+	local targetFlat = horizontal(targetDir)
 
-	currentDir = camera.CFrame.LookVector
-	-- Horizontal heading. When the camera looks almost straight down its look vector has no usable
-	-- heading, but its up vector points the way the camera is "facing".
-	local flat = Vector3.new(currentDir.X, 0, currentDir.Z)
-	if flat.Magnitude < 0.3 and currentDir.Y < 0 then
-		local camUp = camera.CFrame.UpVector
-		flat = Vector3.new(camUp.X, 0, camUp.Z)
-	end
-	if flat.Magnitude < 0.01 then flat = Vector3.new(0, 0, -1) end
-	takeoffFlat = flat.Unit
-	-- Pitch the takeoff direction upward so the bird climbs during the grace period
-	if currentDir.Y < TAKEOFF_PITCH then
-		currentDir = takeoffFlat + Vector3.new(0, TAKEOFF_PITCH, 0)
-	end
-	currentDir = currentDir.Unit
-	orient = CFrame.lookAt(Vector3.zero, currentDir)
-	speed = TAKEOFF_START_SPEED
-	bank = 0
-	flightStartTime = os.clock()
+	if lookFlat.Magnitude > 0.15 then birdHeading = lookFlat.Unit end
+	updateLoopState(targetDir, look0)
 
+	-- Bird-frame errors
+	local pitchErrBird = math.atan2(lv.Y, -lv.Z)
+	-- Only during a loop: a target far below the nose is reached by pulling through, not pushing over
+	if loopCommitted and pitchErrBird < -LOOP_PULL_THRESHOLD then
+		pitchErrBird += 2 * math.pi
+	end
+	-- Only pitch when the target is roughly in the bird's pitch plane. If it is mostly to the side,
+	-- just yaw toward it, so a small height difference never reads as a huge pitch error.
+	pitchErrBird *= clamp01(1 - (math.abs(lv.X) - 0.3) / 0.5)
+	local yawErrBird = -math.asin(math.clamp(lv.X, -1, 1)) -- negative = turn right
+
+	-- World-frame errors (positive yaw = turn left)
+	local pitchErrWorld = elevation(targetDir) - elevation(look0)
+	local yawErrWorld = 0
+	if lookFlat.Magnitude > 0.05 and targetFlat.Magnitude > 0.05 then
+		yawErrWorld = signedYawAngle(lookFlat.Unit, targetFlat.Unit)
+		-- A camera pointing almost straight up/down has an unreliable heading: fade the yaw out
+		yawErrWorld *= clamp01((targetFlat.Magnitude - 0.1) / 0.2)
+	end
+
+	-- World-frame weight: upright and not pointing near-vertical, and not in the middle of a loop
+	local w = 0
+	if not loopCommitted then
+		w = clamp01(up0.Y * 3) * clamp01((lookFlat.Magnitude - 0.2) / 0.3)
+	end
+
+	local pitchErr = pitchErrBird + (pitchErrWorld - pitchErrBird) * w
+
+	-- Less authority at low speed, so the top of a loop (slowest point) feels like a stall
+	local authority = math.clamp(speed / CRUISE_SPEED, MIN_TURN_AUTHORITY, 1)
+	local pitchStep = math.clamp(pitchErr * TURN_RESPONSE, -MAX_PITCH_RATE, MAX_PITCH_RATE) * authority * dt
+	local yawStepBird = math.clamp(yawErrBird * (1 - w) * TURN_RESPONSE, -MAX_YAW_RATE, MAX_YAW_RATE) * authority * dt
+	local yawStepWorld = math.clamp(yawErrWorld * w * TURN_RESPONSE, -MAX_YAW_RATE, MAX_YAW_RATE) * authority * dt
+
+	orient = CFrame.fromAxisAngle(Vector3.yAxis, yawStepWorld)
+		* orient
+		* CFrame.fromAxisAngle(Vector3.xAxis, pitchStep)
+		* CFrame.fromAxisAngle(Vector3.yAxis, yawStepBird)
+
+	-- Level the wings; fades out near vertical where "level" is undefined. Upside down is only
+	-- allowed while still pulling through a loop; otherwise the bird rolls back feet-down.
+	local right, up, look = orient.RightVector, orient.UpVector, orient.LookVector
+	local levelWeight = horizontal(look).Magnitude
+	local keepInverted = up.Y < 0 and pitchErr > INVERTED_HOLD_ERROR
+	local rollErr
+	if keepInverted then
+		rollErr = math.atan2(-right.Y, -up.Y) -- level, but stay inverted
+	else
+		rollErr = math.atan2(right.Y, up.Y)   -- level and upright
+	end
+	local rollStep = rollErr * (1 - math.exp(-LEVEL_RESPONSE * dt)) * levelWeight
+	rollStep = math.clamp(rollStep, -MAX_ROLL_RECOVER_RATE * dt, MAX_ROLL_RECOVER_RATE * dt)
+	orient = (orient * CFrame.fromAxisAngle(Vector3.zAxis, -rollStep)):Orthonormalize()
+
+	currentDir = orient.LookVector
+
+	return dt > 0 and (yawStepBird + yawStepWorld) / dt or 0
+end
+
+-- Where the bird wants to point: the camera direction (or the locked free-look heading), swung by A/D.
+local function getTargetDir()
+	if inputState.freeLook then
+		lockedLook = lockedLook or camera.CFrame.LookVector
+	else
+		lockedLook = nil
+	end
+
+	local baseLook = lockedLook or camera.CFrame.LookVector
+	-- Right after takeoff, a camera below the horizon only steers the heading but can't pull the
+	-- bird down yet, so it flies forward first and then dives
+	if os.clock() - flightStartTime < TAKEOFF_FORWARD_TIME and baseLook.Y < 0 then
+		local flat = horizontal(baseLook)
+		if flat.Magnitude < 0.3 then flat = takeoffFlat end
+		baseLook = flat.Unit
+	end
+
+	local swing = CFrame.fromAxisAngle(Vector3.yAxis, -getSwingInput() * SIDE_STEER_ANGLE)
+	return swing:VectorToWorldSpace(baseLook)
+end
+
+--------------------------------------------------------------------------------
+-- Speed
+--------------------------------------------------------------------------------
+
+local function updateSpeed(dt, braking, boosting)
+	local elapsed = os.clock() - flightStartTime
+
+	if braking then
+		speed += (0 - speed) * (1 - math.exp(-BRAKE_ACCEL * dt))
+	elseif elapsed < TAKEOFF_RAMP_TIME then
+		-- Takeoff: start slowly and accelerate (quadratic ease-in) up to cruise speed
+		local alpha = elapsed / TAKEOFF_RAMP_TIME
+		speed = TAKEOFF_START_SPEED + (CRUISE_SPEED - TAKEOFF_START_SPEED) * alpha * alpha
+	else
+		local targetSpeed = boosting and BOOST_SPEED or CRUISE_SPEED
+
+		-- Thrust: ease up toward cruise/boost speed (never pushes you above it)
+		if speed < targetSpeed then
+			speed += (targetSpeed - speed) * (1 - math.exp(-ACCEL * dt))
+		end
+
+		-- Gravity along the flight path: diving accelerates, climbing decelerates
+		local acceleration = -currentDir.Y * GRAVITY_ACCEL
+
+		-- Drag (only above the thrust speed): grows with speed squared, so a vertical dive
+		-- accelerates at ~GRAVITY_ACCEL at first and levels off at DIVE_TERMINAL_SPEED
+		if speed > targetSpeed then
+			acceleration -= GRAVITY_ACCEL * (speed / DIVE_TERMINAL_SPEED) ^ 2
+		end
+
+		speed = math.clamp(speed + acceleration * dt, MIN_SPEED, MAX_SPEED)
+	end
+end
+
+--------------------------------------------------------------------------------
+-- Flight objects (physics movers)
+--------------------------------------------------------------------------------
+
+local function createMovers()
 	attachment = Instance.new("Attachment")
 	attachment.Parent = root
 
@@ -258,153 +386,146 @@ function startFlying()
 	alignOrientation.MaxTorque = math.huge
 	alignOrientation.Responsiveness = 20
 	alignOrientation.Parent = root
+end
 
-	updateConn = RunService.RenderStepped:Connect(function(dt)
-		-- Land when touching the ground
-		if os.clock() - flightStartTime > TAKEOFF_GRACE then
-			local hit = workspace:Raycast(root.Position, Vector3.new(0, -GROUND_CHECK_DIST, 0), rayParams)
-			if hit then
-				stopFlying(true)
-				return
-			end
+local function destroyMovers()
+	for _, obj in {linearVelocity, alignOrientation, attachment} do
+		if obj then obj:Destroy() end
+	end
+	linearVelocity, alignOrientation, attachment = nil, nil, nil
+end
+
+--------------------------------------------------------------------------------
+-- Take off and land
+--------------------------------------------------------------------------------
+
+local function cancelFovTween()
+	if fovTween then fovTween:Cancel() fovTween = nil end
+end
+
+local function cancelSkid()
+	if skidConn then skidConn:Disconnect() skidConn = nil end
+end
+
+-- Slide forward and ease to a stop
+local function startSkid(skidVelocity)
+	cancelSkid()
+	if skidVelocity.Magnitude <= 0.5 or not root then return end
+
+	local skidStart = os.clock()
+	skidConn = RunService.Heartbeat:Connect(function()
+		local t = (os.clock() - skidStart) / SKID_TIME
+		if t >= 1 or not root or not root.Parent then
+			cancelSkid()
+			return
 		end
-		local turnInput = getSwingInput()
-
-		local braking = inputState.brake
-		local boostHeld = inputState.boost
-		local boosting = boostHeld and not braking
-
-		-- Free-look: while C is held, the bird keeps the heading the camera had when C was
-		-- pressed, so the camera can move without affecting the flight direction
-		local freeLook = inputState.freeLook
-		if freeLook then
-			lockedLook = lockedLook or camera.CFrame.LookVector
-		else
-			lockedLook = nil
-		end
-
-		-- Steering: head toward where the camera looks (or the locked heading), A/D swing it left/right
-		local yawRotation = CFrame.fromAxisAngle(Vector3.yAxis, -turnInput * SIDE_STEER_ANGLE)
-		local baseLook = lockedLook or camera.CFrame.LookVector
-		-- Right after takeoff, a camera looking below the horizon only steers the bird (heading)
-		-- but can't pull it down yet, so it flies forward first and then dives
-		if os.clock() - flightStartTime < TAKEOFF_FORWARD_TIME and baseLook.Y < 0 then
-			local baseFlat = Vector3.new(baseLook.X, 0, baseLook.Z)
-			if baseFlat.Magnitude < 0.3 then baseFlat = takeoffFlat end
-			baseLook = baseFlat.Unit
-		end
-		local targetDir = yawRotation:VectorToWorldSpace(baseLook)
-
-		-- Plane-like attitude steering. Two ways of measuring "how far is the target":
-		--  * bird frame (own axes): needed for loops, when the target is behind the nose or the bird is upside down
-		--  * world frame (heading + elevation): used in normal upright flight, so turning left/right
-		--    (A/D) changes only the heading and never causes a pitch kick
-		-- They are blended by how far the target is in front of the bird.
-		local lv = orient:VectorToObjectSpace(targetDir) -- target in bird space: +X right, +Y up, -Z forward
-		local look0, up0 = orient.LookVector, orient.UpVector
-
-		-- Bird-frame errors
-		local pitchErrBird = math.atan2(lv.Y, -lv.Z)
-		-- Target far below/behind the nose: keep pulling through the loop rather than pushing over the front
-		if pitchErrBird < -LOOP_THRESHOLD then
-			pitchErrBird += 2 * math.pi
-		end
-		-- Only pitch (loop) when the target is roughly in the bird's pitch plane. If it is mostly to the
-		-- side (e.g. A/D swung it past the beam), just yaw toward it: otherwise a tiny height difference
-		-- on a target behind/beside the bird would read as a huge pitch error and kick the nose up.
-		pitchErrBird *= math.clamp(1 - (math.abs(lv.X) - 0.3) / 0.5, 0, 1)
-		local yawErrBird = -math.asin(math.clamp(lv.X, -1, 1)) -- negative = turn right
-
-		-- World-frame errors (positive yaw = turn left)
-		local pitchErrWorld = math.asin(math.clamp(targetDir.Y, -1, 1)) - math.asin(math.clamp(look0.Y, -1, 1))
-		local lookFlat = Vector3.new(look0.X, 0, look0.Z)
-		local targetFlat = Vector3.new(targetDir.X, 0, targetDir.Z)
-		local yawErrWorld = 0
-		if lookFlat.Magnitude > 0.05 and targetFlat.Magnitude > 0.05 then
-			local lf, tf = lookFlat.Unit, targetFlat.Unit
-			yawErrWorld = math.atan2(lf.Z * tf.X - lf.X * tf.Z, lf:Dot(tf))
-		end
-
-		-- World-frame weight: target ahead of the nose OR camera at about the bird's own height (so
-		-- looking backwards while level is just a turn-around, not a pull-up), bird upright, not near-vertical
-		local wFront = math.clamp(-lv.Z / 0.3, 0, 1)
-		local wLevel = math.clamp(1 - (math.abs(pitchErrWorld) - LOOP_MODE_ANGLE) / math.rad(30), 0, 1)
-		local wUpright = math.clamp(up0.Y * 3, 0, 1)
-		local wHoriz = math.clamp((lookFlat.Magnitude - 0.2) / 0.3, 0, 1)
-		local w = math.max(wFront, wLevel) * wUpright * wHoriz
-
-		local pitchErr = pitchErrBird + (pitchErrWorld - pitchErrBird) * w
-
-		-- Less authority at low speed, so the top of a loop (slowest point) feels like a stall
-		local authority = math.clamp(speed / CRUISE_SPEED, MIN_TURN_AUTHORITY, 1)
-		local pitchStep = math.clamp(pitchErr * TURN_RESPONSE, -MAX_PITCH_RATE, MAX_PITCH_RATE) * authority * dt
-		local yawStepBird = math.clamp(yawErrBird * (1 - w) * TURN_RESPONSE, -MAX_YAW_RATE, MAX_YAW_RATE) * authority * dt
-		local yawStepWorld = math.clamp(yawErrWorld * w * TURN_RESPONSE, -MAX_YAW_RATE, MAX_YAW_RATE) * authority * dt
-
-		orient = CFrame.fromAxisAngle(Vector3.yAxis, yawStepWorld)
-			* orient
-			* CFrame.fromAxisAngle(Vector3.xAxis, pitchStep)
-			* CFrame.fromAxisAngle(Vector3.yAxis, yawStepBird)
-
-		-- Level the wings; fades out near vertical where "level" is undefined.
-		-- Upside down is only allowed while still pulling through a loop; otherwise the bird
-		-- rolls back feet-down (shortest way) once the manoeuvre is done.
-		local right, up, look = orient.RightVector, orient.UpVector, orient.LookVector
-		local levelWeight = Vector3.new(look.X, 0, look.Z).Magnitude
-		local keepInverted = up.Y < 0 and pitchErr > INVERTED_HOLD_ERROR
-		local rollErr
-		if keepInverted then
-			rollErr = math.atan2(-right.Y, -up.Y) -- level, but stay inverted
-		else
-			rollErr = math.atan2(right.Y, up.Y)   -- level and upright
-		end
-		local rollStep = rollErr * (1 - math.exp(-LEVEL_RESPONSE * dt)) * levelWeight
-		rollStep = math.clamp(rollStep, -MAX_ROLL_RECOVER_RATE * dt, MAX_ROLL_RECOVER_RATE * dt)
-		orient = (orient * CFrame.fromAxisAngle(Vector3.zAxis, -rollStep)):Orthonormalize()
-
-		currentDir = orient.LookVector
-
-		-- Yaw rate (rad/s) in the bird's own frame: positive = turning left (used for banking)
-		local yawRate = dt > 0 and (yawStepBird + yawStepWorld) / dt or 0
-
-		-- Speed: always gliding forward unless LCtrl is held
-		if braking then
-			speed += (0 - speed) * (1 - math.exp(-BRAKE_ACCEL * dt))
-		elseif os.clock() - flightStartTime < TAKEOFF_RAMP_TIME then
-			-- Takeoff: start slowly and accelerate (quadratic ease-in) up to cruise speed
-			local alpha = (os.clock() - flightStartTime) / TAKEOFF_RAMP_TIME
-			speed = TAKEOFF_START_SPEED + (CRUISE_SPEED - TAKEOFF_START_SPEED) * alpha * alpha
-		else
-			local targetSpeed = boosting and BOOST_SPEED or CRUISE_SPEED
-
-			-- Thrust: ease up toward cruise/boost speed (never pushes you above it)
-			if speed < targetSpeed then
-				speed += (targetSpeed - speed) * (1 - math.exp(-ACCEL * dt))
-			end
-
-			-- Gravity along the flight path: diving accelerates, climbing decelerates
-			local acceleration = -currentDir.Y * GRAVITY_ACCEL
-
-			-- Drag (only above the thrust speed): grows with speed squared, so a vertical dive
-			-- accelerates at ~GRAVITY_ACCEL at first and levels off at DIVE_TERMINAL_SPEED
-			if speed > targetSpeed then
-				acceleration -= GRAVITY_ACCEL * (speed / DIVE_TERMINAL_SPEED) ^ 2
-			end
-
-			speed = math.clamp(speed + acceleration * dt, MIN_SPEED, MAX_SPEED)
-		end
-
-		linearVelocity.VectorVelocity = currentDir * speed
-
-		-- Bank into turns for a nicer look
-		local targetBank = math.clamp(yawRate * BANK_PER_TURN_RATE, -MAX_BANK, MAX_BANK)
-		bank += (targetBank - bank) * (1 - math.exp(-6 * dt))
-		alignOrientation.CFrame = orient * CFrame.Angles(0, 0, bank)
-
-		-- Boost FOV effect
-		local targetFov = boosting and BOOST_FOV or NORMAL_FOV
-		camera.FieldOfView += (targetFov - camera.FieldOfView) * (1 - math.exp(-5 * dt))
+		local fade = (1 - t) ^ 2
+		local vel = root.AssemblyLinearVelocity
+		root.AssemblyLinearVelocity = Vector3.new(skidVelocity.X * fade, vel.Y, skidVelocity.Z * fade)
 	end)
+end
+
+local function stopFlying(upright)
+	if not flying then return end
+	flying = false
+
+	if updateConn then updateConn:Disconnect() updateConn = nil end
+	destroyMovers()
+
+	-- Ease the FOV back instead of snapping (e.g. when landing while boosting)
+	cancelFovTween()
+	fovTween = TweenService:Create(
+		camera,
+		TweenInfo.new(FOV_RETURN_TIME, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+		{FieldOfView = NORMAL_FOV}
+	)
+	fovTween:Play()
+
+	-- Stand upright and keep some forward speed
+	local skidVelocity = Vector3.zero
+	if upright == true and root then
+		local flat = horizontal(currentDir)
+		-- Horizontal part of the flight velocity: steeper dives skid less forward
+		skidVelocity = flat * speed * SKID_SPEED_FACTOR
+		if flat.Magnitude < 0.01 then flat = Vector3.new(0, 0, -1) end
+		root.AssemblyLinearVelocity = skidVelocity
+		root.AssemblyAngularVelocity = Vector3.zero
+		root.CFrame = CFrame.lookAt(root.Position, root.Position + flat.Unit)
+	end
+
+	if humanoid then humanoid.PlatformStand = false end
+
+	-- Swap the flight controls back to the takeoff control
+	unbindFlightActions()
+	if humanoid and humanoid.Health > 0 then bindTakeoff() end
+
+	startSkid(skidVelocity)
+end
+
+-- One frame of flight
+local function step(dt)
+	-- Land when touching the ground
+	if os.clock() - flightStartTime > TAKEOFF_GRACE then
+		local hit = workspace:Raycast(root.Position, Vector3.new(0, -GROUND_CHECK_DIST, 0), rayParams)
+		if hit then
+			stopFlying(true)
+			return
+		end
+	end
+
+	local braking = inputState.brake
+	local boosting = inputState.boost and not braking
+
+	local yawRate = updateAttitude(dt, getTargetDir())
+	updateSpeed(dt, braking, boosting)
+
+	linearVelocity.VectorVelocity = currentDir * speed
+
+	-- Bank into turns for a nicer look
+	local targetBank = math.clamp(yawRate * BANK_PER_TURN_RATE, -MAX_BANK, MAX_BANK)
+	bank += (targetBank - bank) * (1 - math.exp(-6 * dt))
+	alignOrientation.CFrame = orient * CFrame.Angles(0, 0, bank)
+
+	-- Boost FOV effect
+	local targetFov = boosting and BOOST_FOV or NORMAL_FOV
+	camera.FieldOfView += (targetFov - camera.FieldOfView) * (1 - math.exp(-5 * dt))
+end
+
+function startFlying()
+	if flying or not humanoid or humanoid.Health <= 0 then return end
+	cancelSkid()
+	cancelFovTween()
+	lockedLook = nil
+	loopCommitted = false
+	flying = true
+	humanoid.PlatformStand = true
+	unbindTakeoff()
+	bindFlightActions()
+
+	-- Takeoff direction: the camera heading, pitched upward so the bird climbs during the grace period.
+	-- When the camera looks almost straight down its look vector has no usable heading, but its up
+	-- vector points the way the camera is "facing".
+	local look = camera.CFrame.LookVector
+	local flat = horizontal(look)
+	if flat.Magnitude < 0.3 and look.Y < 0 then
+		flat = horizontal(camera.CFrame.UpVector)
+	end
+	if flat.Magnitude < 0.01 then flat = Vector3.new(0, 0, -1) end
+	takeoffFlat = flat.Unit
+	birdHeading = takeoffFlat
+
+	currentDir = look
+	if currentDir.Y < TAKEOFF_PITCH then
+		currentDir = takeoffFlat + Vector3.new(0, TAKEOFF_PITCH, 0)
+	end
+	currentDir = currentDir.Unit
+	orient = CFrame.lookAt(Vector3.zero, currentDir)
+	speed = TAKEOFF_START_SPEED
+	bank = 0
+	flightStartTime = os.clock()
+
+	createMovers()
+	updateConn = RunService.RenderStepped:Connect(step)
 end
 
 -- Flight HUD: plain orange text in the bottom left, shown while flying or skidding.
