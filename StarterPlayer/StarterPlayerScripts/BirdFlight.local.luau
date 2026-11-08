@@ -31,12 +31,12 @@ local FREELOOK_KEY = Enum.KeyCode.C -- hold to look around without steering the 
 local CRUISE_SPEED = 40      -- normal glide speed
 local BOOST_SPEED = 60       -- speed while boosting
 local MIN_SPEED = 10         -- slowest the bird can glide (while not braking)
-local BRAKE_MIN_SPEED = 5    -- braking slows the bird down to this and no further (it keeps gliding forward, never stands still)
+local BRAKE_MIN_SPEED = 15    -- braking slows the bird down to this and no further (it keeps gliding forward, never stands still)
 local MAX_SPEED = 140
 local GRAVITY_ACCEL = 35     -- acceleration (studs/s^2) along the flight path when diving straight down; climbing slows you by the same rule
 local DIVE_TERMINAL_SPEED = 140 -- terminal velocity of a straight vertical dive (shallower dives top out lower)
 local ACCEL = 0.5            -- how quickly speed approaches the cruise/boost speed
-local BRAKE_ACCEL = 2        -- how quickly braking slows you toward BRAKE_MIN_SPEED
+local BRAKE_ACCEL = 1        -- how quickly braking slows you toward BRAKE_MIN_SPEED
 
 -- Steering
 local TURN_RESPONSE = 4      -- how strongly the bird turns toward the camera (higher = snappier)
