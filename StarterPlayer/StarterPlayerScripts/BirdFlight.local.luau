@@ -31,11 +31,12 @@ local FREELOOK_KEY = Enum.KeyCode.C -- hold to look around without steering the 
 local CRUISE_SPEED = 40      -- normal glide speed
 local BOOST_SPEED = 60       -- speed while boosting
 local MIN_SPEED = 10         -- slowest the bird can glide (while not braking)
+local BRAKE_MIN_SPEED = 5    -- braking slows the bird down to this and no further (it keeps gliding forward, never stands still)
 local MAX_SPEED = 140
 local GRAVITY_ACCEL = 35     -- acceleration (studs/s^2) along the flight path when diving straight down; climbing slows you by the same rule
 local DIVE_TERMINAL_SPEED = 140 -- terminal velocity of a straight vertical dive (shallower dives top out lower)
 local ACCEL = 0.5            -- how quickly speed approaches the cruise/boost speed
-local BRAKE_ACCEL = 2        -- how quickly braking stops you
+local BRAKE_ACCEL = 2        -- how quickly braking slows you toward BRAKE_MIN_SPEED
 
 -- Steering
 local TURN_RESPONSE = 4      -- how strongly the bird turns toward the camera (higher = snappier)
@@ -64,7 +65,7 @@ local BANK_PER_TURN_RATE = 0.6       -- radians of bank per (rad/s) of turning; 
 
 -- Camera
 local NORMAL_FOV = 70
-local BOOST_FOV = 85
+local BOOST_FOV = 75
 local FOV_RETURN_TIME = 0.8   -- seconds for the FOV to ease back to normal after landing
 
 -- Takeoff and landing
@@ -372,7 +373,7 @@ end
 
 local function updateSpeed(dt, braking, boosting)
 	if braking then
-		speed += (0 - speed) * (1 - math.exp(-BRAKE_ACCEL * dt))
+		speed += (BRAKE_MIN_SPEED - speed) * (1 - math.exp(-BRAKE_ACCEL * dt))
 	elseif state == State.Takeoff and stateTime() < TAKEOFF_RAMP_TIME then
 		-- Takeoff: start slowly and accelerate (quadratic ease-in) up to cruise speed
 		local alpha = stateTime() / TAKEOFF_RAMP_TIME
@@ -636,9 +637,9 @@ local HUD_LINES = {
 		return string.format("height: %d", math.floor(root.Position.Y - SEA_LEVEL + 0.5))
 	end,
 	-- Debug: uncomment to show the current state
-	function()
-	 	return "state: " .. state
-	end,
+	-- function()
+	-- 	return "state: " .. state
+	-- end,
 }
 
 local hudLabels = {}
