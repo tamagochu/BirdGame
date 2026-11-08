@@ -407,8 +407,10 @@ function startFlying()
 	end)
 end
 
--- Flight HUD: plain orange text in the bottom left (height above speed), shown while flying or skidding
+-- Flight HUD: plain orange text in the bottom left, shown while flying or skidding.
+-- Add/remove entries in HUD_LINES to change what's shown; they stack top to bottom.
 local HUD_COLOR = Color3.fromRGB(255, 140, 60)
+local HUD_LINE_HEIGHT = 38 -- vertical spacing between lines
 
 local gui = Instance.new("ScreenGui")
 gui.Name = "FlightSpeedUI"
@@ -419,41 +421,45 @@ gui.Parent = player:WaitForChild("PlayerGui")
 local hud = Instance.new("Frame")
 hud.AnchorPoint = Vector2.new(0, 1)
 hud.Position = UDim2.new(0, 30, 1, -30)
-hud.Size = UDim2.fromOffset(280, 76)
 hud.BackgroundTransparency = 1
 hud.Parent = gui
 
-local heightLabel = Instance.new("TextLabel")
-heightLabel.BackgroundTransparency = 1
-heightLabel.Position = UDim2.fromOffset(0, 0)
-heightLabel.Size = UDim2.new(1, 0, 0, 34)
-heightLabel.Font = Enum.Font.GothamBold
-heightLabel.TextSize = 28
-heightLabel.TextColor3 = HUD_COLOR
-heightLabel.TextXAlignment = Enum.TextXAlignment.Left
-heightLabel.Text = "0 studs"
-heightLabel.Parent = hud
+-- Each entry: a function that returns the text for that line, called every frame while flying
+local HUD_LINES = {
+	function()
+		return string.format("speed: %d", math.floor(root.AssemblyLinearVelocity.Magnitude + 0.5))
+	end,
+	function()
+		-- Height above sea level (negative below it)
+		return string.format("height: %d", math.floor(root.Position.Y - SEA_LEVEL + 0.5))
+	end,
+}
 
-local speedLabel = Instance.new("TextLabel")
-speedLabel.BackgroundTransparency = 1
-speedLabel.Position = UDim2.fromOffset(0, 38)
-speedLabel.Size = UDim2.new(1, 0, 0, 34)
-speedLabel.Font = Enum.Font.GothamBold
-speedLabel.TextSize = 28
-speedLabel.TextColor3 = HUD_COLOR
-speedLabel.TextXAlignment = Enum.TextXAlignment.Left
-speedLabel.Text = "0 studs/s"
-speedLabel.Parent = hud
+local hudLabels = {}
+for i, getText in HUD_LINES do
+	local textLabel = Instance.new("TextLabel")
+	textLabel.BackgroundTransparency = 1
+	textLabel.Position = UDim2.fromOffset(0, (i - 1) * HUD_LINE_HEIGHT)
+	textLabel.Size = UDim2.new(1, 0, 0, 34)
+	textLabel.Font = Enum.Font.GothamBold
+	textLabel.TextSize = 28
+	textLabel.TextColor3 = HUD_COLOR
+	textLabel.TextXAlignment = Enum.TextXAlignment.Left
+	textLabel.Text = ""
+	textLabel.Parent = hud
+	table.insert(hudLabels, textLabel)
+end
+
+hud.Size = UDim2.fromOffset(280, #HUD_LINES * HUD_LINE_HEIGHT)
 
 RunService.RenderStepped:Connect(function()
 	local active = (flying or skidConn ~= nil) and root ~= nil and root.Parent ~= nil
 	gui.Enabled = active
 	if not active then return end
 
-	speedLabel.Text = string.format("speed: %d", math.floor(root.AssemblyLinearVelocity.Magnitude + 0.5))
-
-	-- Height above sea level (negative below it)
-	heightLabel.Text = string.format("height: %d", math.floor(root.Position.Y - SEA_LEVEL + 0.5))
+	for i, getText in HUD_LINES do
+		hudLabels[i].Text = getText()
+	end
 end)
 
 local function onCharacterAdded(character)
