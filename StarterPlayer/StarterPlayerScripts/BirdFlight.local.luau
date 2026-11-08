@@ -46,6 +46,8 @@ local LOOP_ELEVATION_ANGLE = math.rad(60)  -- ...and the camera must be this far
 local LOOP_EXIT_ANGLE = math.rad(40)       -- the loop ends once the nose is this close to the camera target
 local LOOP_CANCEL_ANGLE = math.rad(60)     -- ...or if the camera heading comes back to within this of the heading the loop started in
 local LOOP_PULL_THRESHOLD = math.rad(110)  -- during a loop, a target more than this far below the nose is reached by pulling through, not pushing over
+local LOOP_MAX_TIME = 6        -- safety net: a loop never lasts longer than this (seconds)...
+local LOOP_COOLDOWN = 1.5      -- ...and then can't restart for this long
 
 -- Leveling and banking
 local LEVEL_RESPONSE = 2             -- how quickly the wings level out after turning/looping
@@ -90,6 +92,8 @@ local birdHeading = Vector3.new(0, 0, -1)    -- last reliable horizontal heading
 local lockedLook                             -- heading kept while free-look is held
 local loopCommitted = false                  -- true from the start of a loop until it is done
 local loopStartHeading = Vector3.new(0, 0, -1)
+local loopStartTime = 0
+local loopCooldownUntil = 0
 
 local rayParams = RaycastParams.new()
 rayParams.FilterType = Enum.RaycastFilterType.Exclude
@@ -222,20 +226,23 @@ local function updateLoopState(targetDir, look0)
 	local targetHeading = headingKnown and targetFlat.Unit or nil
 
 	if not loopCommitted then
-		if targetHeading then
+		if targetHeading and os.clock() >= loopCooldownUntil then
 			local headingDiff = math.abs(signedYawAngle(birdHeading, targetHeading))
 			local elevDiff = math.abs(elevation(targetDir) - elevation(look0))
 			if headingDiff > LOOP_HEADING_ANGLE and elevDiff > LOOP_ELEVATION_ANGLE then
 				loopCommitted = true
 				loopStartHeading = birdHeading
+				loopStartTime = os.clock()
 			end
 		end
 	else
 		local angleToTarget = math.acos(math.clamp(look0:Dot(targetDir), -1, 1))
 		local backOnCourse = targetHeading ~= nil
 			and math.abs(signedYawAngle(loopStartHeading, targetHeading)) < LOOP_CANCEL_ANGLE
-		if angleToTarget < LOOP_EXIT_ANGLE or backOnCourse then
+		local timedOut = os.clock() - loopStartTime > LOOP_MAX_TIME
+		if angleToTarget < LOOP_EXIT_ANGLE or backOnCourse or timedOut then
 			loopCommitted = false
+			if timedOut then loopCooldownUntil = os.clock() + LOOP_COOLDOWN end
 		end
 	end
 end
@@ -256,10 +263,20 @@ local function updateAttitude(dt, targetDir)
 	if loopCommitted and pitchErrBird < -LOOP_PULL_THRESHOLD then
 		pitchErrBird += 2 * math.pi
 	end
-	-- Only pitch when the target is roughly in the bird's pitch plane. If it is mostly to the side,
-	-- just yaw toward it, so a small height difference never reads as a huge pitch error.
-	pitchErrBird *= clamp01(1 - (math.abs(lv.X) - 0.3) / 0.5)
+	if loopCommitted then
+		-- In a loop the pull must not fade just because the target is off to one side (that made the
+		-- bird circle upward in a spiral): pitch until the target is in front, THEN yaw toward it.
+		pitchErrBird *= clamp01((1 - math.abs(lv.X)) / 0.15)
+	else
+		-- Only pitch when the target is roughly in the bird's pitch plane. If it is mostly to the side,
+		-- just yaw toward it, so a small height difference never reads as a huge pitch error.
+		pitchErrBird *= clamp01(1 - (math.abs(lv.X) - 0.3) / 0.5)
+	end
 	local yawErrBird = -math.asin(math.clamp(lv.X, -1, 1)) -- negative = turn right
+	if loopCommitted then
+		-- Little yaw while the target is still behind the bird; full yaw once it is ahead
+		yawErrBird *= 0.25 + 0.75 * clamp01(-lv.Z / 0.3)
+	end
 
 	-- World-frame errors (positive yaw = turn left)
 	local pitchErrWorld = elevation(targetDir) - elevation(look0)
@@ -497,6 +514,7 @@ function startFlying()
 	cancelFovTween()
 	lockedLook = nil
 	loopCommitted = false
+	loopCooldownUntil = 0
 	flying = true
 	humanoid.PlatformStand = true
 	unbindTakeoff()
