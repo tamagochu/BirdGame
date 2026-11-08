@@ -39,6 +39,7 @@ local FOV_RETURN_TIME = 0.8   -- seconds for the FOV to ease back to normal afte
 local GROUND_CHECK_DIST = 4   -- how far below the bird counts as "ground" (raise if it doesn't land, lower if it lands too early)
 local TAKEOFF_GRACE = 1.5     -- seconds after pressing F before landing is checked (must cover the slow takeoff climb)
 local TAKEOFF_PITCH = 0.5      -- minimum upward pitch of the takeoff direction
+local TAKEOFF_FORWARD_TIME = 1.0 -- seconds after takeoff during which the camera can't pull the bird below the horizon (so looking down at takeoff flies forward first instead of somersaulting)
 local TAKEOFF_START_SPEED = 8  -- speed right when pressing F
 local TAKEOFF_RAMP_TIME = 0.5  -- seconds to accelerate from the start speed up to cruise speed
 local BANK_PER_TURN_RATE = 0.6 -- radians of bank per (rad/s) of turning; raise for more lean
@@ -56,6 +57,7 @@ local orient = CFrame.identity -- the bird's full 3D attitude (rotation only)
 local speed = 0
 local bank = 0
 local flightStartTime = 0
+local takeoffFlat = Vector3.new(0, 0, -1) -- horizontal heading chosen at takeoff
 local lockedLook -- heading the bird keeps steering toward while free-look is held
 local rayParams = RaycastParams.new()
 rayParams.FilterType = Enum.RaycastFilterType.Exclude
@@ -220,9 +222,18 @@ function startFlying()
 	bindFlightActions()
 
 	currentDir = camera.CFrame.LookVector
+	-- Horizontal heading. When the camera looks almost straight down its look vector has no usable
+	-- heading, but its up vector points the way the camera is "facing".
+	local flat = Vector3.new(currentDir.X, 0, currentDir.Z)
+	if flat.Magnitude < 0.3 and currentDir.Y < 0 then
+		local camUp = camera.CFrame.UpVector
+		flat = Vector3.new(camUp.X, 0, camUp.Z)
+	end
+	if flat.Magnitude < 0.01 then flat = Vector3.new(0, 0, -1) end
+	takeoffFlat = flat.Unit
 	-- Pitch the takeoff direction upward so the bird climbs during the grace period
 	if currentDir.Y < TAKEOFF_PITCH then
-		currentDir = Vector3.new(currentDir.X, TAKEOFF_PITCH, currentDir.Z)
+		currentDir = takeoffFlat + Vector3.new(0, TAKEOFF_PITCH, 0)
 	end
 	currentDir = currentDir.Unit
 	orient = CFrame.lookAt(Vector3.zero, currentDir)
@@ -274,7 +285,15 @@ function startFlying()
 
 		-- Steering: head toward where the camera looks (or the locked heading), A/D swing it left/right
 		local yawRotation = CFrame.fromAxisAngle(Vector3.yAxis, -turnInput * SIDE_STEER_ANGLE)
-		local targetDir = yawRotation:VectorToWorldSpace(lockedLook or camera.CFrame.LookVector)
+		local baseLook = lockedLook or camera.CFrame.LookVector
+		-- Right after takeoff, a camera looking below the horizon only steers the bird (heading)
+		-- but can't pull it down yet, so it flies forward first and then dives
+		if os.clock() - flightStartTime < TAKEOFF_FORWARD_TIME and baseLook.Y < 0 then
+			local baseFlat = Vector3.new(baseLook.X, 0, baseLook.Z)
+			if baseFlat.Magnitude < 0.3 then baseFlat = takeoffFlat end
+			baseLook = baseFlat.Unit
+		end
+		local targetDir = yawRotation:VectorToWorldSpace(baseLook)
 
 		-- Plane-like attitude steering. Two ways of measuring "how far is the target":
 		--  * bird frame (own axes): needed for loops, when the target is behind the nose or the bird is upside down
