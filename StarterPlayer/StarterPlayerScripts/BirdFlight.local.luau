@@ -2,6 +2,7 @@ local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
+local ContextActionService = game:GetService("ContextActionService")
 
 local player = Players.LocalPlayer
 local camera = workspace.CurrentCamera
@@ -62,6 +63,92 @@ rayParams.FilterType = Enum.RaycastFilterType.Exclude
 local skidConn
 local fovTween
 
+-- Input: keyboard, gamepad and touch buttons all go through ContextActionService and write
+-- into inputState; the flight loop only reads inputState (no direct key polling for actions).
+-- A/D swing comes from the default PlayerModule move vector, so it works the same on keyboard
+-- (A/D), gamepad (left stick) and mobile (left thumbstick).
+local TAKEOFF_ACTION = "BirdTakeoff"
+local BOOST_ACTION = "BirdBoost"
+local BRAKE_ACTION = "BirdBrake"
+local FREELOOK_ACTION = "BirdFreeLook"
+local ACTION_PRIORITY = Enum.ContextActionPriority.High.Value
+
+-- Touch button layout (guesses; tweak to taste). Only shown on touch devices.
+local TAKEOFF_BUTTON_POS = UDim2.new(1, -180, 1, -150)
+local BOOST_BUTTON_POS = UDim2.new(1, -180, 1, -150)
+local BRAKE_BUTTON_POS = UDim2.new(1, -260, 1, -90)
+local FREELOOK_BUTTON_POS = UDim2.new(1, -260, 1, -170)
+
+local inputState = {boost = false, brake = false, freeLook = false}
+local controls -- PlayerModule controls, loaded in the background
+
+task.spawn(function()
+	local ok, result = pcall(function()
+		return require(player:WaitForChild("PlayerScripts"):WaitForChild("PlayerModule")):GetControls()
+	end)
+	if ok then controls = result end
+end)
+
+-- -1 (left) .. +1 (right)
+local function getSwingInput()
+	if controls then
+		return math.clamp(controls:GetMoveVector().X, -1, 1)
+	end
+	local x = 0 -- fallback until the controls have loaded
+	if UserInputService:IsKeyDown(Enum.KeyCode.D) then x += 1 end
+	if UserInputService:IsKeyDown(Enum.KeyCode.A) then x -= 1 end
+	return x
+end
+
+local startFlying -- defined below
+
+local function holdHandler(key)
+	return function(_, state)
+		-- Begin = held; End/Cancel (including being unbound while held) = released
+		inputState[key] = state == Enum.UserInputState.Begin
+		return Enum.ContextActionResult.Pass
+	end
+end
+
+local function configureButton(name, title, position)
+	ContextActionService:SetTitle(name, title)
+	ContextActionService:SetPosition(name, position)
+end
+
+local function unbindTakeoff()
+	ContextActionService:UnbindAction(TAKEOFF_ACTION)
+end
+
+local function bindTakeoff()
+	ContextActionService:BindActionAtPriority(TAKEOFF_ACTION, function(_, state)
+		if state == Enum.UserInputState.Begin then
+			startFlying()
+		end
+		return Enum.ContextActionResult.Sink -- also keeps gamepad A from jumping
+	end, true, ACTION_PRIORITY, TOGGLE_KEY, Enum.KeyCode.ButtonA)
+	configureButton(TAKEOFF_ACTION, "Fly", TAKEOFF_BUTTON_POS)
+end
+
+local function unbindFlightActions()
+	ContextActionService:UnbindAction(BOOST_ACTION)
+	ContextActionService:UnbindAction(BRAKE_ACTION)
+	ContextActionService:UnbindAction(FREELOOK_ACTION)
+	inputState.boost, inputState.brake, inputState.freeLook = false, false, false
+end
+
+local function bindFlightActions()
+	inputState.boost, inputState.brake, inputState.freeLook = false, false, false
+	ContextActionService:BindActionAtPriority(BOOST_ACTION, holdHandler("boost"), true, ACTION_PRIORITY,
+		Enum.KeyCode.LeftShift, Enum.KeyCode.W, Enum.KeyCode.ButtonR2)
+	ContextActionService:BindActionAtPriority(BRAKE_ACTION, holdHandler("brake"), true, ACTION_PRIORITY,
+		Enum.KeyCode.LeftControl, Enum.KeyCode.ButtonL2)
+	ContextActionService:BindActionAtPriority(FREELOOK_ACTION, holdHandler("freeLook"), true, ACTION_PRIORITY,
+		FREELOOK_KEY, Enum.KeyCode.ButtonR3)
+	configureButton(BOOST_ACTION, "Boost", BOOST_BUTTON_POS)
+	configureButton(BRAKE_ACTION, "Brake", BRAKE_BUTTON_POS)
+	configureButton(FREELOOK_ACTION, "Look", FREELOOK_BUTTON_POS)
+end
+
 local function cancelFovTween()
 	if fovTween then fovTween:Cancel() fovTween = nil end
 end
@@ -101,6 +188,10 @@ local function stopFlying(upright)
 
 	if humanoid then humanoid.PlatformStand = false end
 
+	-- Swap the flight controls back to the takeoff control
+	unbindFlightActions()
+	if humanoid and humanoid.Health > 0 then bindTakeoff() end
+
 	-- Skid: slide forward and ease to a stop
 	cancelSkid()
 	if skidVelocity.Magnitude > 0.5 and root then
@@ -118,13 +209,15 @@ local function stopFlying(upright)
 	end
 end
 
-local function startFlying()
+function startFlying()
 	if flying or not humanoid or humanoid.Health <= 0 then return end
 	cancelSkid()
 	cancelFovTween()
 	lockedLook = nil
 	flying = true
 	humanoid.PlatformStand = true
+	unbindTakeoff()
+	bindFlightActions()
 
 	currentDir = camera.CFrame.LookVector
 	-- Pitch the takeoff direction upward so the bird climbs during the grace period
@@ -164,17 +257,15 @@ local function startFlying()
 				return
 			end
 		end
-		local turnInput = 0
-		if UserInputService:IsKeyDown(Enum.KeyCode.D) then turnInput += 1 end
-		if UserInputService:IsKeyDown(Enum.KeyCode.A) then turnInput -= 1 end
+		local turnInput = getSwingInput()
 
-		local braking = UserInputService:IsKeyDown(Enum.KeyCode.LeftControl)
-		local boostHeld = UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) or UserInputService:IsKeyDown(Enum.KeyCode.W)
+		local braking = inputState.brake
+		local boostHeld = inputState.boost
 		local boosting = boostHeld and not braking
 
 		-- Free-look: while C is held, the bird keeps the heading the camera had when C was
 		-- pressed, so the camera can move without affecting the flight direction
-		local freeLook = UserInputService:IsKeyDown(FREELOOK_KEY) and UserInputService:GetFocusedTextBox() == nil
+		local freeLook = inputState.freeLook
 		if freeLook then
 			lockedLook = lockedLook or camera.CFrame.LookVector
 		else
@@ -352,16 +443,12 @@ local function onCharacterAdded(character)
 	humanoid = character:WaitForChild("Humanoid")
 	root = character:WaitForChild("HumanoidRootPart")
 	rayParams.FilterDescendantsInstances = {character}
-	humanoid.Died:Connect(function() stopFlying() end)
+	humanoid.Died:Connect(function()
+		unbindTakeoff()
+		stopFlying()
+	end)
+	if humanoid.Health > 0 and not flying then bindTakeoff() end
 end
-
-UserInputService.InputBegan:Connect(function(input, gameProcessed)
-	if gameProcessed then return end
-	if input.KeyCode == TOGGLE_KEY then
-		if flying then return end -- flight can only end by landing on the ground
-		startFlying()
-	end
-end)
 
 player.CharacterAdded:Connect(onCharacterAdded)
 if player.Character then onCharacterAdded(player.Character) end
