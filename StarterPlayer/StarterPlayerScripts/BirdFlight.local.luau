@@ -1,8 +1,14 @@
 --!nolint LocalShadow
 -- BirdFlight.client.lua (LocalScript)
 -- Press F to take off. The bird steers toward where the camera looks.
+--
+-- The bird is always in exactly one state:
+--   Grounded -> Takeoff -> Gliding <-> Looping -> Landing -> Grounded
+-- Each state has enter / exit / update hooks (see the state machine section). Anything that
+-- depends on the phase of flight checks `state`, not scattered flags and timers.
+--
 -- Sections: services, tuning, state, input, math helpers, steering, speed, flight objects,
---           take off / land, per-frame step, HUD, character lifecycle.
+--           state machine, HUD, character lifecycle.
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -24,7 +30,7 @@ local FREELOOK_KEY = Enum.KeyCode.C -- hold to look around without steering the 
 -- Speed
 local CRUISE_SPEED = 40      -- normal glide speed
 local BOOST_SPEED = 60       -- speed while boosting
-local MIN_SPEED = 20         -- slowest the bird can glide (while not braking)
+local MIN_SPEED = 10         -- slowest the bird can glide (while not braking)
 local MAX_SPEED = 140
 local GRAVITY_ACCEL = 35     -- acceleration (studs/s^2) along the flight path when diving straight down; climbing slows you by the same rule
 local DIVE_TERMINAL_SPEED = 140 -- terminal velocity of a straight vertical dive (shallower dives top out lower)
@@ -38,12 +44,12 @@ local MAX_YAW_RATE = math.rad(90)    -- fastest the bird can yaw (rad/s)
 local MIN_TURN_AUTHORITY = 0.5       -- turning is sluggish at low speed (stall feel): authority = speed/CRUISE_SPEED, never below this
 local SIDE_STEER_ANGLE = math.rad(70) -- how far A/D (left stick / thumbstick) swing the heading
 
--- Loops. A loop only starts when the camera faces the OPPOSITE way (heading) AND is well above or
--- below the nose. Anything else is a plain turn or push-over, so flying up and down while looking
--- the same way never loops.
+-- Loops. Gliding becomes Looping only when the camera faces the OPPOSITE way (heading) AND is well
+-- above or below the nose. Anything else is a plain turn or push-over, so flying up and down while
+-- looking the same way never loops.
 local LOOP_HEADING_ANGLE = math.rad(110)   -- camera heading must differ from the bird's heading by more than this...
 local LOOP_ELEVATION_ANGLE = math.rad(60)  -- ...and the camera must be this far above/below the nose (otherwise it's a flat U-turn)
-local LOOP_EXIT_ANGLE = math.rad(40)       -- the loop ends once the nose is this close to the camera target
+local LOOP_EXIT_ANGLE = math.rad(40)       -- Looping ends once the nose is this close to the camera target
 local LOOP_CANCEL_ANGLE = math.rad(60)     -- ...or if the camera heading comes back to within this of the heading the loop started in
 local LOOP_PULL_THRESHOLD = math.rad(110)  -- during a loop, a target more than this far below the nose is reached by pulling through, not pushing over
 local LOOP_MAX_TIME = 6        -- safety net: a loop never lasts longer than this (seconds)...
@@ -63,12 +69,12 @@ local FOV_RETURN_TIME = 0.8   -- seconds for the FOV to ease back to normal afte
 
 -- Takeoff and landing
 local GROUND_CHECK_DIST = 4   -- how far below the bird counts as "ground" (raise if it doesn't land, lower if it lands too early)
-local TAKEOFF_GRACE = 1.5     -- seconds after pressing F before landing is checked (must cover the slow takeoff climb)
+local TAKEOFF_GRACE = 1.5     -- length of the Takeoff state in seconds: no landing check and no loops until it ends (must cover the slow climb)
 local TAKEOFF_PITCH = 0.5     -- minimum upward pitch of the takeoff direction
-local TAKEOFF_FORWARD_TIME = 1.0 -- seconds after takeoff during which the camera can't pull the bird below the horizon
+local TAKEOFF_FORWARD_TIME = 1.0 -- seconds into Takeoff during which the camera can't pull the bird below the horizon (keep below TAKEOFF_GRACE)
 local TAKEOFF_START_SPEED = 8 -- speed right when pressing F
-local TAKEOFF_RAMP_TIME = 0.5 -- seconds to accelerate from the start speed up to cruise speed
-local SKID_TIME = 0.6         -- seconds the bird slides after landing
+local TAKEOFF_RAMP_TIME = 0.5 -- seconds to accelerate from the start speed up to cruise speed (keep below TAKEOFF_GRACE)
+local SKID_TIME = 0.6         -- length of the Landing state: seconds the bird slides after landing
 local SKID_SPEED_FACTOR = 0.5 -- fraction of landing speed kept as skid speed (raise for a longer skid)
 
 local SEA_LEVEL = 0           -- world Y that counts as height 0 on the HUD (set to your water level's Y)
@@ -77,23 +83,39 @@ local SEA_LEVEL = 0           -- world Y that counts as height 0 on the HUD (set
 -- State
 --------------------------------------------------------------------------------
 
-local flying = false
+local State = {
+	Grounded = "Grounded",
+	Takeoff = "Takeoff",
+	Gliding = "Gliding",
+	Looping = "Looping",
+	Landing = "Landing",
+}
+local IN_FLIGHT = {[State.Takeoff] = true, [State.Gliding] = true, [State.Looping] = true}
+
+local state = State.Grounded
+local stateEnteredAt = os.clock()
+local states = {}          -- state name -> {enter, exit, update}; filled in the state machine section
+local setState             -- defined in the state machine section
+local requestTakeoff       -- defined in the state machine section
+
+local function stateTime() -- seconds spent in the current state
+	return os.clock() - stateEnteredAt
+end
+
 local humanoid, root
-local attachment, linearVelocity, alignOrientation, updateConn
-local skidConn, fovTween
+local attachment, linearVelocity, alignOrientation
+local fovTween
 
 local orient = CFrame.identity               -- the bird's full 3D attitude (rotation only)
 local currentDir = Vector3.new(0, 0, -1)     -- orient.LookVector
 local speed = 0
 local bank = 0
-local flightStartTime = 0
 local takeoffFlat = Vector3.new(0, 0, -1)    -- horizontal heading chosen at takeoff
 local birdHeading = Vector3.new(0, 0, -1)    -- last reliable horizontal heading of the nose
 local lockedLook                             -- heading kept while free-look is held
-local loopCommitted = false                  -- true from the start of a loop until it is done
 local loopStartHeading = Vector3.new(0, 0, -1)
-local loopStartTime = 0
 local loopCooldownUntil = 0
+local skidVelocity = Vector3.zero            -- horizontal velocity the Landing state fades out
 
 local rayParams = RaycastParams.new()
 rayParams.FilterType = Enum.RaycastFilterType.Exclude
@@ -101,7 +123,7 @@ rayParams.FilterType = Enum.RaycastFilterType.Exclude
 --------------------------------------------------------------------------------
 -- Input
 -- Keyboard, gamepad and touch buttons all go through ContextActionService and write into
--- inputState; the flight loop only reads inputState. A/D swing comes from the default PlayerModule
+-- inputState; the flight code only reads inputState. A/D swing comes from the default PlayerModule
 -- move vector, so it works the same on keyboard (A/D), gamepad (left stick) and mobile (thumbstick).
 --------------------------------------------------------------------------------
 
@@ -138,12 +160,10 @@ local function getSwingInput()
 	return x
 end
 
-local startFlying -- defined below
-
 local function holdHandler(key)
-	return function(_, state)
+	return function(_, actionState)
 		-- Begin = held; End/Cancel (including being unbound while held) = released
-		inputState[key] = state == Enum.UserInputState.Begin
+		inputState[key] = actionState == Enum.UserInputState.Begin
 		return Enum.ContextActionResult.Pass
 	end
 end
@@ -158,9 +178,9 @@ local function unbindTakeoff()
 end
 
 local function bindTakeoff()
-	ContextActionService:BindActionAtPriority(TAKEOFF_ACTION, function(_, state)
-		if state == Enum.UserInputState.Begin then
-			startFlying()
+	ContextActionService:BindActionAtPriority(TAKEOFF_ACTION, function(_, actionState)
+		if actionState == Enum.UserInputState.Begin then
+			requestTakeoff()
 		end
 		return Enum.ContextActionResult.Sink -- also keeps gamepad A from jumping
 	end, true, ACTION_PRIORITY, TOGGLE_KEY, Enum.KeyCode.ButtonA)
@@ -217,32 +237,30 @@ end
 --     backwards while level are just turns and never pitch the bird
 --------------------------------------------------------------------------------
 
--- Decides whether a loop is in progress. A loop is only started by a camera that faces the
--- opposite way (and is well above/below the nose); once started it stays committed (a latch, so
--- it can't flip-flop at the boundary) until the nose is near the target or the camera turns back.
-local function updateLoopState(targetDir, look0)
+-- Gliding -> Looping when the camera faces the opposite way (and is well above/below the nose).
+-- Looping -> Gliding when the nose is near the target, the camera turns back, or the loop times out.
+-- Being a state (a latch), it can't flip-flop at the boundary. Takeoff never loops.
+local function updateLoopTransitions(targetDir, look0)
 	local targetFlat = horizontal(targetDir)
 	local headingKnown = targetFlat.Magnitude > 0.2 -- looking almost straight up/down has no usable heading
 	local targetHeading = headingKnown and targetFlat.Unit or nil
 
-	if not loopCommitted then
+	if state == State.Gliding then
 		if targetHeading and os.clock() >= loopCooldownUntil then
 			local headingDiff = math.abs(signedYawAngle(birdHeading, targetHeading))
 			local elevDiff = math.abs(elevation(targetDir) - elevation(look0))
 			if headingDiff > LOOP_HEADING_ANGLE and elevDiff > LOOP_ELEVATION_ANGLE then
-				loopCommitted = true
-				loopStartHeading = birdHeading
-				loopStartTime = os.clock()
+				setState(State.Looping)
 			end
 		end
-	else
+	elseif state == State.Looping then
 		local angleToTarget = math.acos(math.clamp(look0:Dot(targetDir), -1, 1))
 		local backOnCourse = targetHeading ~= nil
 			and math.abs(signedYawAngle(loopStartHeading, targetHeading)) < LOOP_CANCEL_ANGLE
-		local timedOut = os.clock() - loopStartTime > LOOP_MAX_TIME
+		local timedOut = stateTime() > LOOP_MAX_TIME
 		if angleToTarget < LOOP_EXIT_ANGLE or backOnCourse or timedOut then
-			loopCommitted = false
 			if timedOut then loopCooldownUntil = os.clock() + LOOP_COOLDOWN end
+			setState(State.Gliding)
 		end
 	end
 end
@@ -255,15 +273,16 @@ local function updateAttitude(dt, targetDir)
 	local targetFlat = horizontal(targetDir)
 
 	if lookFlat.Magnitude > 0.15 then birdHeading = lookFlat.Unit end
-	updateLoopState(targetDir, look0)
+	updateLoopTransitions(targetDir, look0)
+	local looping = state == State.Looping
 
 	-- Bird-frame errors
 	local pitchErrBird = math.atan2(lv.Y, -lv.Z)
 	-- Only during a loop: a target far below the nose is reached by pulling through, not pushing over
-	if loopCommitted and pitchErrBird < -LOOP_PULL_THRESHOLD then
+	if looping and pitchErrBird < -LOOP_PULL_THRESHOLD then
 		pitchErrBird += 2 * math.pi
 	end
-	if loopCommitted then
+	if looping then
 		-- In a loop the pull must not fade just because the target is off to one side (that made the
 		-- bird circle upward in a spiral): pitch until the target is in front, THEN yaw toward it.
 		pitchErrBird *= clamp01((1 - math.abs(lv.X)) / 0.15)
@@ -273,7 +292,7 @@ local function updateAttitude(dt, targetDir)
 		pitchErrBird *= clamp01(1 - (math.abs(lv.X) - 0.3) / 0.5)
 	end
 	local yawErrBird = -math.asin(math.clamp(lv.X, -1, 1)) -- negative = turn right
-	if loopCommitted then
+	if looping then
 		-- Little yaw while the target is still behind the bird; full yaw once it is ahead
 		yawErrBird *= 0.25 + 0.75 * clamp01(-lv.Z / 0.3)
 	end
@@ -289,7 +308,7 @@ local function updateAttitude(dt, targetDir)
 
 	-- World-frame weight: upright and not pointing near-vertical, and not in the middle of a loop
 	local w = 0
-	if not loopCommitted then
+	if not looping then
 		w = clamp01(up0.Y * 3) * clamp01((lookFlat.Magnitude - 0.2) / 0.3)
 	end
 
@@ -335,9 +354,9 @@ local function getTargetDir()
 	end
 
 	local baseLook = lockedLook or camera.CFrame.LookVector
-	-- Right after takeoff, a camera below the horizon only steers the heading but can't pull the
+	-- Early in Takeoff, a camera below the horizon only steers the heading but can't pull the
 	-- bird down yet, so it flies forward first and then dives
-	if os.clock() - flightStartTime < TAKEOFF_FORWARD_TIME and baseLook.Y < 0 then
+	if state == State.Takeoff and stateTime() < TAKEOFF_FORWARD_TIME and baseLook.Y < 0 then
 		local flat = horizontal(baseLook)
 		if flat.Magnitude < 0.3 then flat = takeoffFlat end
 		baseLook = flat.Unit
@@ -352,13 +371,11 @@ end
 --------------------------------------------------------------------------------
 
 local function updateSpeed(dt, braking, boosting)
-	local elapsed = os.clock() - flightStartTime
-
 	if braking then
 		speed += (0 - speed) * (1 - math.exp(-BRAKE_ACCEL * dt))
-	elseif elapsed < TAKEOFF_RAMP_TIME then
+	elseif state == State.Takeoff and stateTime() < TAKEOFF_RAMP_TIME then
 		-- Takeoff: start slowly and accelerate (quadratic ease-in) up to cruise speed
-		local alpha = elapsed / TAKEOFF_RAMP_TIME
+		local alpha = stateTime() / TAKEOFF_RAMP_TIME
 		speed = TAKEOFF_START_SPEED + (CRUISE_SPEED - TAKEOFF_START_SPEED) * alpha * alpha
 	else
 		local targetSpeed = boosting and BOOST_SPEED or CRUISE_SPEED
@@ -412,42 +429,53 @@ local function destroyMovers()
 	linearVelocity, alignOrientation, attachment = nil, nil, nil
 end
 
---------------------------------------------------------------------------------
--- Take off and land
---------------------------------------------------------------------------------
-
 local function cancelFovTween()
 	if fovTween then fovTween:Cancel() fovTween = nil end
 end
 
-local function cancelSkid()
-	if skidConn then skidConn:Disconnect() skidConn = nil end
+--------------------------------------------------------------------------------
+-- State machine
+-- setState(new) runs the old state's exit, then the new state's enter. Flight setup and teardown
+-- are shared by the three flight states: beginFlight() when Takeoff starts, endFlight() whenever
+-- the bird leaves the flight states (to Landing, or straight to Grounded on death/respawn).
+--------------------------------------------------------------------------------
+
+-- Pitch the bird into its takeoff direction, create the movers, switch to the flight controls
+local function beginFlight()
+	cancelFovTween()
+	lockedLook = nil
+	loopCooldownUntil = 0
+	humanoid.PlatformStand = true
+	unbindTakeoff()
+	bindFlightActions()
+
+	-- Takeoff direction: the camera heading, pitched upward so the bird climbs during Takeoff.
+	-- When the camera looks almost straight down its look vector has no usable heading, but its up
+	-- vector points the way the camera is "facing".
+	local look = camera.CFrame.LookVector
+	local flat = horizontal(look)
+	if flat.Magnitude < 0.3 and look.Y < 0 then
+		flat = horizontal(camera.CFrame.UpVector)
+	end
+	if flat.Magnitude < 0.01 then flat = Vector3.new(0, 0, -1) end
+	takeoffFlat = flat.Unit
+	birdHeading = takeoffFlat
+
+	currentDir = look
+	if currentDir.Y < TAKEOFF_PITCH then
+		currentDir = takeoffFlat + Vector3.new(0, TAKEOFF_PITCH, 0)
+	end
+	currentDir = currentDir.Unit
+	orient = CFrame.lookAt(Vector3.zero, currentDir)
+	speed = TAKEOFF_START_SPEED
+	bank = 0
+
+	createMovers()
 end
 
--- Slide forward and ease to a stop
-local function startSkid(skidVelocity)
-	cancelSkid()
-	if skidVelocity.Magnitude <= 0.5 or not root then return end
-
-	local skidStart = os.clock()
-	skidConn = RunService.Heartbeat:Connect(function()
-		local t = (os.clock() - skidStart) / SKID_TIME
-		if t >= 1 or not root or not root.Parent then
-			cancelSkid()
-			return
-		end
-		local fade = (1 - t) ^ 2
-		local vel = root.AssemblyLinearVelocity
-		root.AssemblyLinearVelocity = Vector3.new(skidVelocity.X * fade, vel.Y, skidVelocity.Z * fade)
-	end)
-end
-
-local function stopFlying(upright)
-	if not flying then return end
-	flying = false
-
-	if updateConn then updateConn:Disconnect() updateConn = nil end
+local function endFlight()
 	destroyMovers()
+	unbindFlightActions()
 
 	-- Ease the FOV back instead of snapping (e.g. when landing while boosting)
 	cancelFovTween()
@@ -457,37 +485,23 @@ local function stopFlying(upright)
 		{FieldOfView = NORMAL_FOV}
 	)
 	fovTween:Play()
-
-	-- Stand upright and keep some forward speed
-	local skidVelocity = Vector3.zero
-	if upright == true and root then
-		local flat = horizontal(currentDir)
-		-- Horizontal part of the flight velocity: steeper dives skid less forward
-		skidVelocity = flat * speed * SKID_SPEED_FACTOR
-		if flat.Magnitude < 0.01 then flat = Vector3.new(0, 0, -1) end
-		root.AssemblyLinearVelocity = skidVelocity
-		root.AssemblyAngularVelocity = Vector3.zero
-		root.CFrame = CFrame.lookAt(root.Position, root.Position + flat.Unit)
-	end
-
-	if humanoid then humanoid.PlatformStand = false end
-
-	-- Swap the flight controls back to the takeoff control
-	unbindFlightActions()
-	if humanoid and humanoid.Health > 0 then bindTakeoff() end
-
-	startSkid(skidVelocity)
 end
 
--- One frame of flight
-local function step(dt)
-	-- Land when touching the ground
-	if os.clock() - flightStartTime > TAKEOFF_GRACE then
-		local hit = workspace:Raycast(root.Position, Vector3.new(0, -GROUND_CHECK_DIST, 0), rayParams)
-		if hit then
-			stopFlying(true)
-			return
-		end
+local function touchingGround()
+	return workspace:Raycast(root.Position, Vector3.new(0, -GROUND_CHECK_DIST, 0), rayParams) ~= nil
+end
+
+-- One frame of flight, shared by Takeoff, Gliding and Looping
+local function flightUpdate(dt)
+	if not root or not root.Parent then
+		setState(State.Grounded)
+		return
+	end
+
+	-- Land when touching the ground (not during Takeoff, which has to climb away from it)
+	if state ~= State.Takeoff and touchingGround() then
+		setState(State.Landing)
+		return
 	end
 
 	local braking = inputState.brake
@@ -508,45 +522,94 @@ local function step(dt)
 	camera.FieldOfView += (targetFov - camera.FieldOfView) * (1 - math.exp(-5 * dt))
 end
 
-function startFlying()
-	if flying or not humanoid or humanoid.Health <= 0 then return end
-	cancelSkid()
-	cancelFovTween()
-	lockedLook = nil
-	loopCommitted = false
-	loopCooldownUntil = 0
-	flying = true
-	humanoid.PlatformStand = true
-	unbindTakeoff()
-	bindFlightActions()
+states[State.Grounded] = {
+	enter = function()
+		if humanoid then humanoid.PlatformStand = false end
+		if humanoid and humanoid.Health > 0 then bindTakeoff() end
+	end,
+}
 
-	-- Takeoff direction: the camera heading, pitched upward so the bird climbs during the grace period.
-	-- When the camera looks almost straight down its look vector has no usable heading, but its up
-	-- vector points the way the camera is "facing".
-	local look = camera.CFrame.LookVector
-	local flat = horizontal(look)
-	if flat.Magnitude < 0.3 and look.Y < 0 then
-		flat = horizontal(camera.CFrame.UpVector)
+states[State.Takeoff] = {
+	enter = beginFlight,
+	update = function(dt)
+		if stateTime() > TAKEOFF_GRACE then
+			setState(State.Gliding)
+		end
+		flightUpdate(dt) -- runs whichever flight state we are in now
+	end,
+}
+
+states[State.Gliding] = {
+	update = flightUpdate,
+}
+
+states[State.Looping] = {
+	enter = function()
+		loopStartHeading = birdHeading
+	end,
+	update = flightUpdate,
+}
+
+-- Landing: stand upright, keep some forward speed and slide to a stop, then Grounded.
+-- The takeoff control is available again right away, so F during the skid takes off.
+states[State.Landing] = {
+	enter = function()
+		local flat = horizontal(currentDir)
+		-- Horizontal part of the flight velocity: steeper dives skid less forward
+		skidVelocity = flat * speed * SKID_SPEED_FACTOR
+		if flat.Magnitude < 0.01 then flat = Vector3.new(0, 0, -1) end
+		root.AssemblyLinearVelocity = skidVelocity
+		root.AssemblyAngularVelocity = Vector3.zero
+		root.CFrame = CFrame.lookAt(root.Position, root.Position + flat.Unit)
+
+		humanoid.PlatformStand = false
+		if humanoid.Health > 0 then bindTakeoff() end
+	end,
+	update = function()
+		local t = stateTime() / SKID_TIME
+		if skidVelocity.Magnitude <= 0.5 or t >= 1 or not root or not root.Parent then
+			setState(State.Grounded)
+			return
+		end
+		local fade = (1 - t) ^ 2
+		local vel = root.AssemblyLinearVelocity
+		root.AssemblyLinearVelocity = Vector3.new(skidVelocity.X * fade, vel.Y, skidVelocity.Z * fade)
+	end,
+}
+
+function setState(newState)
+	if newState == state then return end
+	local oldState = state
+
+	local exit = states[oldState].exit
+	if exit then exit(newState) end
+	if IN_FLIGHT[oldState] and not IN_FLIGHT[newState] then
+		endFlight()
 	end
-	if flat.Magnitude < 0.01 then flat = Vector3.new(0, 0, -1) end
-	takeoffFlat = flat.Unit
-	birdHeading = takeoffFlat
 
-	currentDir = look
-	if currentDir.Y < TAKEOFF_PITCH then
-		currentDir = takeoffFlat + Vector3.new(0, TAKEOFF_PITCH, 0)
-	end
-	currentDir = currentDir.Unit
-	orient = CFrame.lookAt(Vector3.zero, currentDir)
-	speed = TAKEOFF_START_SPEED
-	bank = 0
-	flightStartTime = os.clock()
+	state = newState
+	stateEnteredAt = os.clock()
 
-	createMovers()
-	updateConn = RunService.RenderStepped:Connect(step)
+	local enter = states[newState].enter
+	if enter then enter(oldState) end
 end
 
--- Flight HUD: plain orange text in the bottom left, shown while flying or skidding.
+function requestTakeoff()
+	if state ~= State.Grounded and state ~= State.Landing then return end
+	if not humanoid or humanoid.Health <= 0 then return end
+	setState(State.Takeoff)
+end
+
+RunService.RenderStepped:Connect(function(dt)
+	local update = states[state].update
+	if update then update(dt) end
+end)
+
+--------------------------------------------------------------------------------
+-- HUD
+--------------------------------------------------------------------------------
+
+-- Flight HUD: plain orange text in the bottom left, shown in every state except Grounded.
 -- Add/remove entries in HUD_LINES to change what's shown; they stack top to bottom.
 local HUD_COLOR = Color3.fromRGB(255, 140, 60)
 local HUD_LINE_HEIGHT = 38 -- vertical spacing between lines
@@ -563,7 +626,7 @@ hud.Position = UDim2.new(0, 30, 1, -30)
 hud.BackgroundTransparency = 1
 hud.Parent = gui
 
--- Each entry: a function that returns the text for that line, called every frame while flying
+-- Each entry: a function that returns the text for that line, called every frame while shown
 local HUD_LINES = {
 	function()
 		return string.format("speed: %d", math.floor(root.AssemblyLinearVelocity.Magnitude + 0.5))
@@ -571,6 +634,10 @@ local HUD_LINES = {
 	function()
 		-- Height above sea level (negative below it)
 		return string.format("height: %d", math.floor(root.Position.Y - SEA_LEVEL + 0.5))
+	end,
+	-- Debug: uncomment to show the current state
+	function()
+	 	return "state: " .. state
 	end,
 }
 
@@ -592,7 +659,7 @@ end
 hud.Size = UDim2.fromOffset(280, #HUD_LINES * HUD_LINE_HEIGHT)
 
 RunService.RenderStepped:Connect(function()
-	local active = (flying or skidConn ~= nil) and root ~= nil and root.Parent ~= nil
+	local active = state ~= State.Grounded and root ~= nil and root.Parent ~= nil
 	gui.Enabled = active
 	if not active then return end
 
@@ -601,17 +668,20 @@ RunService.RenderStepped:Connect(function()
 	end
 end)
 
+--------------------------------------------------------------------------------
+-- Character lifecycle
+--------------------------------------------------------------------------------
+
 local function onCharacterAdded(character)
-	cancelSkid()
-	stopFlying()
+	setState(State.Grounded) -- cleans up whatever state the old character was in
 	humanoid = character:WaitForChild("Humanoid")
 	root = character:WaitForChild("HumanoidRootPart")
 	rayParams.FilterDescendantsInstances = {character}
 	humanoid.Died:Connect(function()
 		unbindTakeoff()
-		stopFlying()
+		setState(State.Grounded)
 	end)
-	if humanoid.Health > 0 and not flying then bindTakeoff() end
+	if humanoid.Health > 0 then bindTakeoff() end
 end
 
 player.CharacterAdded:Connect(onCharacterAdded)
