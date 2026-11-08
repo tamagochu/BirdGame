@@ -32,8 +32,27 @@ Input goes through `ContextActionService` (touch buttons appear on mobile only).
 - **Leveling:** the bird rolls back feet-down after a manoeuvre, unless it is still pulling through a loop.
 - **Landing:** raycast down after a grace period, bird stands upright and skids forward briefly.
 - **Camera:** FOV widens when boosting and eases back after landing.
-- **Code layout:** one script, sections in order: tuning, state, input, math helpers, steering (`updateLoopState`, `updateAttitude`, `getTargetDir`), speed, flight movers, take off / land, per-frame `step`, HUD, character lifecycle.
+- **State machine:** the bird is always in exactly one of Grounded, Takeoff, Gliding, Looping, Landing (see "State machine" below).
+- **Code layout:** one script, sections in order: tuning, state, input, math helpers, steering (`updateLoopTransitions`, `updateAttitude`, `getTargetDir`), speed, flight movers, state machine, HUD, character lifecycle.
 - **HUD:** orange text, bottom left, speed over height above `SEA_LEVEL`. Lines are defined in `HUD_LINES` (one function per line, stacked top to bottom).
+
+## State machine
+
+`state` holds the current phase; `setState(new)` runs the old state's `exit`, then the new state's `enter`. A single `RenderStepped` connection calls `states[state].update(dt)`. Takeoff, Gliding and Looping share one `flightUpdate`. Flight setup (`beginFlight`: movers, flight controls, takeoff direction) runs when Takeoff starts; flight teardown (`endFlight`: movers, flight controls, FOV tween) runs whenever the bird leaves the three flight states.
+
+| State | What it owns | Leaves when |
+|---|---|---|
+| Grounded | Takeoff control bound, HUD hidden | Fly pressed -> Takeoff |
+| Takeoff | Slow speed ramp, camera can't pull the nose below the horizon, no landing check, no loops | `TAKEOFF_GRACE` passes -> Gliding |
+| Gliding | World-frame steering, thrust/gravity/drag, landing check | Loop rule met -> Looping; ground hit -> Landing |
+| Looping | Bird-frame steering, pull-through, `LOOP_MAX_TIME` | Nose near target, camera turns back, or timeout -> Gliding; ground hit -> Landing |
+| Landing | Stand upright, skid forward (`SKID_TIME`), takeoff control available again | Skid ends -> Grounded; Fly pressed -> Takeoff |
+
+Death or respawn sends any state straight to Grounded (no skid). Boost, brake and free-look are inputs, not states. Add new behaviour by checking `state` (for example wing animation per state) or by adding a state with enter/exit/update hooks.
+
+Differences from the pre-state-machine script: loops can no longer start during Takeoff (the first `TAKEOFF_GRACE` seconds); the skid runs on `RenderStepped` instead of `Heartbeat`; `TAKEOFF_FORWARD_TIME` and `TAKEOFF_RAMP_TIME` now end with Takeoff, so keep them below `TAKEOFF_GRACE`.
+
+The `state:` debug line in `HUD_LINES` is currently enabled; comment it out to hide it.
 
 ## Steering design (the tricky part)
 
@@ -61,7 +80,8 @@ Lessons learned:
 |---|---|
 | `CRUISE_SPEED` | 40 |
 | `BOOST_SPEED` | 60 |
-| `MIN_SPEED` / `MAX_SPEED` | 20 / 140 |
+| `MIN_SPEED` / `MAX_SPEED` | 10 / 140 |
+| `BRAKE_MIN_SPEED` | 5 (braking never goes below this, so the bird keeps gliding forward) |
 | `GRAVITY_ACCEL` | 35 |
 | `DIVE_TERMINAL_SPEED` | 140 |
 | `ACCEL` / `BRAKE_ACCEL` | 0.5 / 2 |
@@ -77,11 +97,11 @@ Lessons learned:
 | `INVERTED_HOLD_ERROR` | 45° |
 | `SIDE_STEER_ANGLE` | 70° |
 | `MAX_BANK` / `BANK_PER_TURN_RATE` | 30° / 0.6 |
-| `NORMAL_FOV` / `BOOST_FOV` / `FOV_RETURN_TIME` | 70 / 85 / 0.8 s |
+| `NORMAL_FOV` / `BOOST_FOV` / `FOV_RETURN_TIME` | 70 / 75 / 0.8 s |
 | `GROUND_CHECK_DIST` | 4 |
-| `TAKEOFF_GRACE` / `TAKEOFF_PITCH` / `TAKEOFF_FORWARD_TIME` | 1.5 s / 0.5 / 1.0 s |
+| `TAKEOFF_GRACE` (length of Takeoff) / `TAKEOFF_PITCH` / `TAKEOFF_FORWARD_TIME` | 1.5 s / 0.5 / 1.0 s |
 | `TAKEOFF_START_SPEED` / `TAKEOFF_RAMP_TIME` | 8 / 0.5 s |
-| `SKID_TIME` / `SKID_SPEED_FACTOR` | 0.6 s / 0.5 |
+| `SKID_TIME` (length of Landing) / `SKID_SPEED_FACTOR` | 0.6 s / 0.5 |
 | `SEA_LEVEL` | 0 |
 
 ## Scale
@@ -109,13 +129,12 @@ A Python port of the steering code (random camera fuzzing) caught the spiral bug
 6. Take off from the ground and land again right away. Also take off while looking straight down: flies forward ~1 s, then dives.
 7. Free-look (C): camera moves, bird holds heading.
 8. Climb high, flick the camera between up and down (and sideways) for under a second, then hold it down: the bird must come back down, never spiral upward.
+9. Press F during the skid right after landing: it takes off again. Die while flying and while skidding: respawn is grounded with the Fly control working.
 
 ## Ideas not built yet
 
 - Force-based flight (thrust, gravity, drag, lift with stall), built in stages: speed model first, then an aim controller with control inputs, then roll-into-turn banking.
 - Flapping as thrust with a stamina cost, and wing animation tied to flap effort.
-- Half-roll move (real ravens roll inverted and back instead of looping).
-- State machine for grounded / takeoff / gliding / looping / landing.
 - HUD in km/h (multiply studs/s by about 1.008).
 
 ## Working notes for sessions

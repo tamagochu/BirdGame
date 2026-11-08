@@ -637,9 +637,9 @@ local HUD_LINES = {
 		return string.format("height: %d", math.floor(root.Position.Y - SEA_LEVEL + 0.5))
 	end,
 	-- Debug: uncomment to show the current state
-	-- function()
-	-- 	return "state: " .. state
-	-- end,
+	 function()
+	 	return "state: " .. state
+	 end,
 }
 
 local hudLabels = {}
