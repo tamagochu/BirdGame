@@ -8,13 +8,14 @@
 -- depends on the phase of flight checks `state`, not scattered flags and timers.
 --
 -- Sections: services, tuning, state, input, math helpers, steering, speed, flight objects,
---           state machine, HUD, character lifecycle.
+--           landing targeting, state machine, HUD, character lifecycle.
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
 local ContextActionService = game:GetService("ContextActionService")
+local CollectionService = game:GetService("CollectionService")
 
 local player = Players.LocalPlayer
 local camera = workspace.CurrentCamera
@@ -78,6 +79,27 @@ local TAKEOFF_RAMP_TIME = 0.5 -- seconds to accelerate from the start speed up t
 local SKID_TIME = 0.6         -- length of the Landing state: seconds the bird slides after landing
 local SKID_SPEED_FACTOR = 0.5 -- fraction of landing speed kept as skid speed (raise for a longer skid)
 
+-- Landing targeting (aim at a landable surface; the Land action itself comes in a later step)
+local LAND_TAG = "Perch"             -- CollectionService tag for landable parts (a Part, or a Model/Folder holding parts)
+local LAND_MATERIALS = {             -- terrain materials that count as landable
+	[Enum.Material.Grass] = true,
+	[Enum.Material.Mud] = true,
+	[Enum.Material.Sand] = true,
+	[Enum.Material.Ground] = true,
+	[Enum.Material.Rock] = true,
+	[Enum.Material.Snow] = true,
+}
+local LAND_TARGET_RANGE = 300        -- max aim distance in studs
+local LAND_MAX_SLOPE = math.rad(35)  -- max surface tilt from flat
+local LAND_SNAP_ANGLE = math.rad(12) -- aim-snap cone half-angle around the camera look vector
+local LAND_SNAP_RAYS = 8             -- extra rays per snap ring (two rings: half angle and full angle)
+local LAND_TARGET_HZ = 20            -- how often the targeting raycasts run
+local LAND_MIN_AIR_TIME = 0.3        -- Land is ignored (and no marker shown) this long after takeoff starts
+local LAND_SPOT_LIFT = 3             -- the standing-spot ray starts this far above the aimed point...
+local LAND_SPOT_DROP = 30            -- ...and looks this far below it
+local LAND_MARKER_COLOR = Color3.fromRGB(90, 220, 110)
+local LAND_DEBUG = true              -- prints (stand offset, Land presses); set to false when done testing
+
 local SEA_LEVEL = 0           -- world Y that counts as height 0 on the HUD (set to your water level's Y)
 
 --------------------------------------------------------------------------------
@@ -97,6 +119,7 @@ local state = State.Grounded
 local stateEnteredAt = os.clock()
 local states = {}          -- state name -> {enter, exit, update}; filled in the state machine section
 local setState             -- defined in the state machine section
+local requestLanding       -- defined in the landing targeting section
 local requestTakeoff       -- defined in the state machine section
 
 local function stateTime() -- seconds spent in the current state
@@ -116,10 +139,14 @@ local birdHeading = Vector3.new(0, 0, -1)    -- last reliable horizontal heading
 local lockedLook                             -- heading kept while free-look is held
 local loopStartHeading = Vector3.new(0, 0, -1)
 local loopCooldownUntil = 0
+local landTarget                           -- current landing target {hitPos, spot, normal, instance, rootPos}, or nil
+local standOffset                          -- measured distance from the root to the surface when standing (nil until measured)
+local nextTargetTime = 0
 local skidVelocity = Vector3.zero            -- horizontal velocity the Landing state fades out
 
 local rayParams = RaycastParams.new()
 rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.RespectCanCollide = true -- invisible non-colliding parts (Perch markers) are not ground
 
 --------------------------------------------------------------------------------
 -- Input
@@ -128,6 +155,7 @@ rayParams.FilterType = Enum.RaycastFilterType.Exclude
 -- move vector, so it works the same on keyboard (A/D), gamepad (left stick) and mobile (thumbstick).
 --------------------------------------------------------------------------------
 
+local LAND_ACTION = "BirdLand"
 local TAKEOFF_ACTION = "BirdTakeoff"
 local BOOST_ACTION = "BirdBoost"
 local BRAKE_ACTION = "BirdBrake"
@@ -138,6 +166,7 @@ local ACTION_PRIORITY = Enum.ContextActionPriority.High.Value
 local TAKEOFF_BUTTON_POS = UDim2.new(1, -180, 1, -150)
 local BOOST_BUTTON_POS = UDim2.new(1, -180, 1, -150)
 local BRAKE_BUTTON_POS = UDim2.new(1, -260, 1, -90)
+local LAND_BUTTON_POS = UDim2.new(1, -260, 1, -250) -- must not overlap Boost (Fly and Boost share a spot)
 local FREELOOK_BUTTON_POS = UDim2.new(1, -260, 1, -170)
 
 local inputState = {boost = false, brake = false, freeLook = false}
@@ -189,6 +218,7 @@ local function bindTakeoff()
 end
 
 local function unbindFlightActions()
+	ContextActionService:UnbindAction(LAND_ACTION)
 	ContextActionService:UnbindAction(BOOST_ACTION)
 	ContextActionService:UnbindAction(BRAKE_ACTION)
 	ContextActionService:UnbindAction(FREELOOK_ACTION)
@@ -204,6 +234,16 @@ local function bindFlightActions()
 	ContextActionService:BindActionAtPriority(FREELOOK_ACTION, holdHandler("freeLook"), true, ACTION_PRIORITY,
 		FREELOOK_KEY, Enum.KeyCode.ButtonR3)
 	configureButton(BOOST_ACTION, "Boost", BOOST_BUTTON_POS)
+
+	-- Land: same keys as takeoff (which is unbound while flying). Always sinks the input so gamepad A
+	-- never jumps; requestLanding decides whether the press does anything.
+	ContextActionService:BindActionAtPriority(LAND_ACTION, function(_, actionState)
+		if actionState == Enum.UserInputState.Begin then
+			requestLanding()
+		end
+		return Enum.ContextActionResult.Sink
+	end, true, ACTION_PRIORITY, TOGGLE_KEY, Enum.KeyCode.ButtonA)
+	configureButton(LAND_ACTION, "Land", LAND_BUTTON_POS)
 	configureButton(BRAKE_ACTION, "Brake", BRAKE_BUTTON_POS)
 	configureButton(FREELOOK_ACTION, "Look", FREELOOK_BUTTON_POS)
 end
@@ -435,6 +475,208 @@ local function cancelFovTween()
 end
 
 --------------------------------------------------------------------------------
+-- Landing targeting
+-- While flying, the camera aim picks a landable surface: terrain whose material is in
+-- LAND_MATERIALS, or any part (or part inside a Model/Folder) tagged LAND_TAG. The result is
+-- `landTarget` (nil when nothing landable is in aim), shown as a green disk. The Land action
+-- only logs for now; the curve, feasibility check and Approaching state come in later steps.
+--------------------------------------------------------------------------------
+
+-- Client-side marker disk. CanQuery is off so no ray ever hits it.
+local marker = Instance.new("Part")
+marker.Name = "LandMarker"
+marker.Shape = Enum.PartType.Cylinder
+marker.Size = Vector3.new(0.2, 6, 6) -- a cylinder's axis is X, so X is the thickness
+marker.Anchored = true
+marker.CanCollide = false
+marker.CanQuery = false
+marker.CanTouch = false
+marker.CastShadow = false
+marker.Material = Enum.Material.Neon
+marker.Color = LAND_MARKER_COLOR
+marker.Transparency = 1
+marker.Parent = camera
+
+local targetFilter = {marker}
+-- Targeting rays must SEE the invisible, non-colliding Perch parts
+local targetParams = RaycastParams.new()
+targetParams.FilterType = Enum.RaycastFilterType.Exclude
+targetParams.IgnoreWater = true
+targetParams.FilterDescendantsInstances = targetFilter
+-- Standing-spot rays want the REAL surface, so non-colliding parts are skipped
+local standParams = RaycastParams.new()
+standParams.FilterType = Enum.RaycastFilterType.Exclude
+standParams.IgnoreWater = true
+standParams.RespectCanCollide = true
+standParams.FilterDescendantsInstances = targetFilter
+
+local function setRayFilters(character)
+	targetFilter = {character, marker}
+	targetParams.FilterDescendantsInstances = targetFilter
+	standParams.FilterDescendantsInstances = targetFilter
+end
+
+-- Distance from the root to the surface when the character stands, measured once per character
+-- while Grounded (works for any rig). Falls back to a guess until measured.
+local function getStandOffset()
+	return standOffset or (humanoid.HipHeight + root.Size.Y / 2)
+end
+
+local function tryMeasureStandOffset()
+	if standOffset or not humanoid or not root or not root.Parent then return end
+	if humanoid.Health <= 0 or humanoid.FloorMaterial == Enum.Material.Air then return end
+	if math.abs(root.AssemblyLinearVelocity.Y) > 1 then return end
+	local hit = workspace:Raycast(root.Position, Vector3.new(0, -20, 0), rayParams)
+	if hit then
+		standOffset = root.Position.Y - hit.Position.Y
+		if LAND_DEBUG then print(string.format("[Land] stand offset measured: %.2f studs", standOffset)) end
+	end
+end
+
+-- The ground check must reach below the root by more than the standing height, or a tall rig
+-- would never register as touching the ground.
+local function groundCheckDist()
+	return math.max(GROUND_CHECK_DIST, getStandOffset() + 1)
+end
+
+local function isPerch(instance)
+	while instance and instance ~= workspace do
+		if CollectionService:HasTag(instance, LAND_TAG) then return true end
+		instance = instance.Parent
+	end
+	return false
+end
+
+local function isLandable(hit)
+	if hit.Instance:IsA("Terrain") then
+		return LAND_MATERIALS[hit.Material] == true
+	end
+	return isPerch(hit.Instance)
+end
+
+-- Raycast that looks through non-colliding parts (foliage, effects) unless they are Perch markers
+local MAX_SKIPPED_PARTS = 5
+local function castTarget(origin, direction)
+	local filter, found
+	for _ = 1, MAX_SKIPPED_PARTS do
+		local result = workspace:Raycast(origin, direction, targetParams)
+		if not result then break end
+		local instance = result.Instance
+		if instance.CanCollide or instance:IsA("Terrain") or isPerch(instance) then
+			found = result
+			break
+		end
+		filter = filter or table.clone(targetFilter)
+		table.insert(filter, instance)
+		targetParams.FilterDescendantsInstances = filter
+	end
+	if filter then targetParams.FilterDescendantsInstances = targetFilter end
+	return found
+end
+
+-- The real surface to stand on: straight down from just above the aimed point (nudged into the
+-- surface, so aiming at the side of a branch still finds its top). Rejects steep surfaces.
+local function findStandingSpot(hit)
+	local origin = hit.Position - hit.Normal * 0.1 + Vector3.yAxis * LAND_SPOT_LIFT
+	local result = workspace:Raycast(origin, Vector3.new(0, -(LAND_SPOT_LIFT + LAND_SPOT_DROP), 0), standParams)
+	if not result then return nil end
+	if math.acos(math.clamp(result.Normal.Y, -1, 1)) > LAND_MAX_SLOPE then return nil end
+	return result
+end
+
+-- One aim ray -> a full target, or nil if it does not lead to a valid landing spot
+local function evaluateRay(origin, direction)
+	local hit = castTarget(origin, direction * LAND_TARGET_RANGE)
+	if not hit or not isLandable(hit) then return nil end
+	local spot = findStandingSpot(hit)
+	if not spot then return nil end
+	return {
+		hitPos = hit.Position,
+		spot = spot.Position,
+		normal = spot.Normal,
+		instance = spot.Instance,
+		rootPos = spot.Position + Vector3.yAxis * getStandOffset(), -- where the root ends up when standing
+	}
+end
+
+-- Centre ray first. If it finds nothing landable, aim-snap: rays on two rings around the look
+-- vector, and the valid hit closest (in angle) to the look vector wins.
+local SNAP_RING_SCALES = {0.5, 1}
+local function scanForTarget()
+	local origin, look = camera.CFrame.Position, camera.CFrame.LookVector
+	local target = evaluateRay(origin, look)
+	if target then return target end
+
+	local basis = CFrame.lookAt(Vector3.zero, look, math.abs(look.Y) > 0.99 and Vector3.xAxis or Vector3.yAxis)
+	local best, bestAngle
+	for _, ringScale in SNAP_RING_SCALES do
+		local ringAngle = LAND_SNAP_ANGLE * ringScale
+		for i = 0, LAND_SNAP_RAYS - 1 do
+			local phi = i / LAND_SNAP_RAYS * 2 * math.pi
+			local dir = basis:VectorToWorldSpace(Vector3.new(
+				math.sin(ringAngle) * math.cos(phi),
+				math.sin(ringAngle) * math.sin(phi),
+				-math.cos(ringAngle)
+				))
+			local candidate = evaluateRay(origin, dir)
+			if candidate then
+				local angle = math.acos(math.clamp(look:Dot((candidate.hitPos - origin).Unit), -1, 1))
+				if not bestAngle or angle < bestAngle then
+					best, bestAngle = candidate, angle
+				end
+			end
+		end
+	end
+	return best
+end
+
+local function setTarget(target)
+	landTarget = target
+	if not target then
+		marker.Transparency = 1
+		return
+	end
+	local n = target.normal
+	local tangent = n:Cross(Vector3.xAxis)
+	if tangent.Magnitude < 0.1 then tangent = n:Cross(Vector3.zAxis) end
+	marker.CFrame = CFrame.fromMatrix(target.spot + n * 0.15, n, tangent.Unit) -- disk lies on the surface
+	marker.Transparency = 0.35
+end
+
+local function clearTarget()
+	if landTarget then setTarget(nil) end
+	nextTargetTime = 0
+end
+
+-- Targeting runs in Gliding, and in Takeoff once LAND_MIN_AIR_TIME has passed (perch-to-perch hop)
+local function targetingActive()
+	if not root or not root.Parent then return false end
+	if state == State.Gliding then return true end
+	return state == State.Takeoff and stateTime() >= LAND_MIN_AIR_TIME
+end
+
+local function updateTarget()
+	if not targetingActive() then
+		clearTarget()
+		return
+	end
+	local now = os.clock()
+	if now < nextTargetTime then return end
+	nextTargetTime = now + 1 / LAND_TARGET_HZ
+	setTarget(scanForTarget())
+end
+
+-- Step 3 stub: the Land press is accepted only where landing will be allowed, and just logs.
+function requestLanding()
+	local allowed = state == State.Gliding or (state == State.Takeoff and stateTime() >= LAND_MIN_AIR_TIME)
+	if not allowed or not landTarget then return end
+	if LAND_DEBUG then
+		print(string.format("[Land] pressed with a target %.0f studs away (curve not built yet)",
+			(landTarget.rootPos - root.Position).Magnitude))
+	end
+end
+
+--------------------------------------------------------------------------------
 -- State machine
 -- setState(new) runs the old state's exit, then the new state's enter. Flight setup and teardown
 -- are shared by the three flight states: beginFlight() when Takeoff starts, endFlight() whenever
@@ -477,6 +719,7 @@ end
 local function endFlight()
 	destroyMovers()
 	unbindFlightActions()
+	clearTarget()
 
 	-- Ease the FOV back instead of snapping (e.g. when landing while boosting)
 	cancelFovTween()
@@ -489,7 +732,7 @@ local function endFlight()
 end
 
 local function touchingGround()
-	return workspace:Raycast(root.Position, Vector3.new(0, -GROUND_CHECK_DIST, 0), rayParams) ~= nil
+	return workspace:Raycast(root.Position, Vector3.new(0, -groundCheckDist(), 0), rayParams) ~= nil
 end
 
 -- One frame of flight, shared by Takeoff, Gliding and Looping
@@ -504,6 +747,8 @@ local function flightUpdate(dt)
 		setState(State.Landing)
 		return
 	end
+
+	updateTarget()
 
 	local braking = inputState.brake
 	local boosting = inputState.boost and not braking
@@ -524,6 +769,7 @@ local function flightUpdate(dt)
 end
 
 states[State.Grounded] = {
+	update = tryMeasureStandOffset,
 	enter = function()
 		if humanoid then humanoid.PlatformStand = false end
 		if humanoid and humanoid.Health > 0 then bindTakeoff() end
@@ -636,10 +882,14 @@ local HUD_LINES = {
 		-- Height above sea level (negative below it)
 		return string.format("height: %d", math.floor(root.Position.Y - SEA_LEVEL + 0.5))
 	end,
+	function()
+		if not landTarget then return "target: -" end
+		return string.format("target: %d", math.floor((landTarget.rootPos - root.Position).Magnitude + 0.5))
+	end,
 	-- Debug: uncomment to show the current state
-	 function()
-	 	return "state: " .. state
-	 end,
+	function()
+		return "state: " .. state
+	end,
 }
 
 local hudLabels = {}
@@ -678,6 +928,9 @@ local function onCharacterAdded(character)
 	humanoid = character:WaitForChild("Humanoid")
 	root = character:WaitForChild("HumanoidRootPart")
 	rayParams.FilterDescendantsInstances = {character}
+	setRayFilters(character)
+	standOffset = nil -- re-measured for the new character
+	clearTarget()
 	humanoid.Died:Connect(function()
 		unbindTakeoff()
 		setState(State.Grounded)
@@ -687,3 +940,4 @@ end
 
 player.CharacterAdded:Connect(onCharacterAdded)
 if player.Character then onCharacterAdded(player.Character) end
++
