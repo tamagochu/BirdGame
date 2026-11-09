@@ -193,11 +193,11 @@ end
 
 -- Target speed at this point of the approach. Starts exactly at the speed the bird came in with and
 -- ends exactly at Land.TOUCHDOWN_SPEED, with no sudden change at either end. A bird that came in slow
--- first picks up to Land.MIN_APPROACH_SPEED, so a landing from a brake or a hop doesn't crawl.
+-- first picks up to plan.cruiseSpeed (higher for far hops), so a landing from a brake or a hop doesn't crawl.
 local function approachSpeedAt(plan, progress)
 	local entry = plan.entrySpeed
-	local base = lerp(entry, math.max(entry, Land.MIN_APPROACH_SPEED), smoothstep(0, Land.SPEED_UP_END, progress))
-	return lerp(base, Land.TOUCHDOWN_SPEED, smoothstep(0, 1, progress))
+	local base = lerp(entry, math.max(entry, plan.cruiseSpeed), smoothstep(0, Land.SPEED_UP_END, progress))
+	return lerp(base, Land.TOUCHDOWN_SPEED, smoothstep(plan.slowdownStart, 1, progress))
 end
 
 -- Yaw rate of the curve just ahead of the bird. Measured on the curve (not between frames), so a

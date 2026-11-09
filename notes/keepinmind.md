@@ -1,6 +1,6 @@
 # Bird Flight: Project Notes
 
-Start here in a new session. Landing, hopping and perches are covered in `LandingMechanism.md`.
+Start here in a new session. Landing, hopping and perches are covered in `LandingMechanism.md`. The planned survival needs are in `survival.md`.
 If these notes and the code disagree, trust the code. All tuning values are in `BirdTuning.luau`, so they are not repeated here.
 
 ## Goal

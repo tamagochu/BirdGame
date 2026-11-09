@@ -110,7 +110,11 @@ Land.MAX_TURN_RATE = math.rad(140)  -- curve is rejected if it would turn the bi
 Land.PLAN_SAMPLES = 24         -- segments used for arc length, curvature and obstacle checks
 Land.MIN_APPROACH_SPEED = 22   -- a bird slower than this (braking, hopping) speeds up to it early in the approach
 Land.SPEED_UP_END = 0.4        -- fraction of the curve over which that speed-up happens
-Land.TOUCHDOWN_SPEED = 10      -- speed at the end of the curve (the slowdown is spread over the whole curve)
+Land.HOP_FAR_SPEED = 40        -- top speed of a far hop (short hops use Land.MIN_APPROACH_SPEED)
+Land.HOP_NEAR_DISTANCE = 25    -- hops shorter than this aren't sped up...
+Land.HOP_FAR_DISTANCE = 70     -- ...and hops this long or longer get the full speed-up
+Land.HOP_FAR_SLOWDOWN_START = 0.5 -- fraction of the curve a far hop flies before it starts slowing down
+Land.TOUCHDOWN_SPEED = 10     -- speed at the end of the curve (the slowdown is spread over the whole curve)
 Land.FLARE_START = 0.6         -- fraction of the curve where the nose starts lifting (flare)...
 Land.FLARE_PITCH = Land.APPROACH_PITCH -- ...up to this much extra nose-up (equal to the descent angle = nose level at touchdown)
 Land.TURN_SMOOTHING = 6        -- how quickly the bird's attitude follows the curve tangent

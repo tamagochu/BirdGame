@@ -9,6 +9,7 @@ local State = Bird.State
 local IN_FLIGHT = Bird.IN_FLIGHT
 local Land = Tuning.Land
 local horizontal, signedYawAngle, damp = BirdMath.horizontal, BirdMath.signedYawAngle, BirdMath.damp
+local lerp, smoothstep = BirdMath.lerp, BirdMath.smoothstep
 
 local camera = workspace.CurrentCamera
 
@@ -270,6 +271,9 @@ local function buildLandingPlan(target)
 	flat = flat.Unit
 	local finalDir = flat * math.cos(Land.APPROACH_PITCH) - Vector3.yAxis * math.sin(Land.APPROACH_PITCH)
 
+	-- The farther a hop goes, the faster it flies and the later it starts slowing down
+	local hopFarness = isHop and smoothstep(Land.HOP_NEAR_DISTANCE, Land.HOP_FAR_DISTANCE, dist) or 0
+
 	local plan = {
 		p0 = p0,
 		p1 = p0 + startDir * dist * Land.START_HANDLE,
@@ -278,6 +282,8 @@ local function buildLandingPlan(target)
 		finalDir = finalDir,
 		startDir = startDir,
 		entrySpeed = startSpeed,
+		cruiseSpeed = lerp(Land.MIN_APPROACH_SPEED, Land.HOP_FAR_SPEED, hopFarness),
+		slowdownStart = Land.HOP_FAR_SLOWDOWN_START * hopFarness,
 		cum = {0}, -- cum[i + 1] = arc length at t = i / Land.PLAN_SAMPLES
 		total = 0,
 	}

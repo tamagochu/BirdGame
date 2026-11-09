@@ -55,7 +55,7 @@ A cubic bezier from the root to where the root ends up when standing (the surfac
 
 ## Flying the approach
 
-- **Speed** is a function of progress along the curve, not eased over time. It starts exactly at entry speed, ends exactly at `Land.TOUCHDOWN_SPEED`, and slows over the whole curve. Birds slower than `Land.MIN_APPROACH_SPEED` speed up early, so a landing from a brake or hop doesn't crawl.
+- **Speed** is a function of progress along the curve, not eased over time. It starts exactly at entry speed, ends exactly at `Land.TOUCHDOWN_SPEED`, and slows over the whole curve. Birds slower than `Land.MIN_APPROACH_SPEED` speed up early, so a landing from a brake or hop doesn't crawl. Far hops go up to `Land.HOP_FAR_SPEED` and start slowing later, scaled between `Land.HOP_NEAR_DISTANCE` and `Land.HOP_FAR_DISTANCE`.
 - **Flare** equals the descent angle, so the nose is level at touchdown and standing upright causes no visible snap.
 - **Banking** is measured from the curve just ahead, not between frames, so a frame spike can't kick it.
 - **Touchdown:** the approach ends at the end of the curve, or within `Land.TOUCHDOWN_MARGIN` of standing height late in the curve. A targeted landing keeps full speed into the skid (`APPROACH_SKID_SPEED_FACTOR = 1`), so there is no sudden change of speed. Skids from an ordinary ground hit keep half.
