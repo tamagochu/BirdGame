@@ -314,7 +314,7 @@ local function updateTarget()
 	end
 	local now = os.clock()
 	if now < nextTargetTime then return end
-	nextTargetTime = now + 1 / Land.TARGET_HZ
+	nextTargetTime = now + 1 / (IN_FLIGHT[Bird.state] and Land.TARGET_HZ or Land.GROUND_TARGET_HZ)
 	local target = scanForTarget()
 	if target then
 		target.plan = buildLandingPlan(target) -- nil = red marker, Land does nothing
