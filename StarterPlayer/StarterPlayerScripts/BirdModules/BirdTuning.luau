@@ -6,7 +6,7 @@ local Tuning = {}
 Tuning.TOGGLE_KEY = Enum.KeyCode.F
 Tuning.FREELOOK_KEY = Enum.KeyCode.C -- hold to look around without steering the bird
 Tuning.LAND_KEY = Enum.KeyCode.Q     -- lands while flying and hops on the ground; unlike TOGGLE_KEY it never takes off
-Tuning.DEBUG_KEY = Enum.KeyCode.Zero -- turns the debug output on and off (Output messages and the state: line on the HUD)
+Tuning.DEBUG_KEY = Enum.KeyCode.Zero -- turns the debug output on and off (Output messages and the whole HUD)
 
 -- Speed
 Tuning.CRUISE_SPEED = 40      -- normal glide speed
@@ -120,6 +120,12 @@ Land.PATH_RADIUS = 1.5         -- how wide a gap the approach needs: anything so
 Tuning.PERCH_STAND_MARGIN = 0.6 -- the root within this of its standing height counts as standing on the surface below it
 Tuning.PERCH_EDGE_MARGIN = 0.75 -- how far ahead of the root the guard looks for the edge (studs)
 Tuning.PERCH_MAX_DROP = 2       -- a step down of up to this is allowed; anything deeper counts as falling off
+
+-- Perch facing (on a branch the bird looks straight out from one of its long sides)
+Tuning.PERCH_TURN_RESPONSE = 6     -- how quickly the bird turns to face its side of the branch
+Tuning.PERCH_MAX_WIDTH = 10        -- perches wider than this (seen from above) aren't branches, so the bird turns normally on them
+Tuning.PERCH_MIN_LENGTH_RATIO = 1.5 -- a perch must be at least this many times longer than wide to count as a branch
+Tuning.PERCH_FACE_FLIP_MARGIN = 0.2 -- how far past straight along the branch the camera must turn before the bird swaps sides (stops flicker)
 
 Tuning.SEA_LEVEL = 0          -- world Y that counts as height 0 on the HUD (set to your water level's Y)
 

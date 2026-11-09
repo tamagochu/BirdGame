@@ -43,12 +43,14 @@ local bindTakeoff, unbindTakeoff = BirdInput.bindTakeoff, BirdInput.unbindTakeof
 local bindFlightActions, unbindFlightActions = BirdInput.bindFlightActions, BirdInput.unbindFlightActions
 
 local updateAttitude, getTargetDir, updateSpeed = BirdSteering.updateAttitude, BirdSteering.getTargetDir, BirdSteering.updateSpeed
+local applyGroundFreeLook = BirdSteering.applyGroundFreeLook
 
 local getStandOffset, tryMeasureStandOffset = BirdLanding.getStandOffset, BirdLanding.tryMeasureStandOffset
 local groundCheckDist, groundWithin = BirdLanding.groundCheckDist, BirdLanding.groundWithin
 local samplePlan, buildLandingPlan = BirdLanding.samplePlan, BirdLanding.buildLandingPlan
 local updateTarget, clearTarget = BirdLanding.updateTarget, BirdLanding.clearTarget
 local guardPerchEdge, setRayFilters = BirdLanding.guardPerchEdge, BirdLanding.setRayFilters
+local updatePerchFacing = BirdLanding.updatePerchFacing
 
 local states = {}          -- state name -> {enter, exit, update}; filled in the state machine section
 local attachment, linearVelocity, alignOrientation
@@ -379,11 +381,13 @@ end
 
 -- The perch edge guard runs right before physics, so it sees this frame's movement (including the skid)
 -- and corrects it before the bird actually moves
-RunService.PreSimulation:Connect(function()
+RunService.PreSimulation:Connect(function(dt)
 	if Bird.state ~= State.Grounded and Bird.state ~= State.Landing then return end
+	applyGroundFreeLook()
 	if guardPerchEdge() then
 		skidVelocity = Vector3.zero -- ends a skid at the edge
 	end
+	updatePerchFacing(dt)
 end)
 
 RunService.RenderStepped:Connect(function(dt)

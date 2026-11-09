@@ -8,7 +8,7 @@ local BirdMath = require(script.Parent:WaitForChild("BirdMath"))
 local State = Bird.State
 local IN_FLIGHT = Bird.IN_FLIGHT
 local Land = Tuning.Land
-local horizontal = BirdMath.horizontal
+local horizontal, signedYawAngle, damp = BirdMath.horizontal, BirdMath.signedYawAngle, BirdMath.damp
 
 local camera = workspace.CurrentCamera
 
@@ -16,6 +16,9 @@ local standOffset                          -- measured distance from the root to
 local nextTargetTime = 0
 local perchHeight                          -- surface height of the Perch being stood on, or nil when not perched
 local perchSafePos                         -- last root position that was safely on that Perch
+local perchPart                            -- the Perch part being stood on
+local perchAxis                            -- horizontal direction of that branch's length, or nil if it isn't branch-shaped
+local perchFacing                          -- the direction the bird is turning to face on the branch, or nil
 
 local rayParams = RaycastParams.new()
 rayParams.FilterType = Enum.RaycastFilterType.Exclude
@@ -349,6 +352,31 @@ local function groundWithin(distance)
 	return workspace:Raycast(Bird.root.Position, Vector3.new(0, -distance, 0), rayParams) ~= nil
 end
 
+-- The horizontal direction a part runs along, seen from above, or nil if it isn't long and narrow
+local function findBranchAxis(part)
+	local size, cf = part.Size, part.CFrame
+	local axes = {
+		{length = size.X, dir = cf.RightVector},
+		{length = size.Y, dir = cf.UpVector},
+		{length = size.Z, dir = cf.LookVector},
+	}
+	-- The most vertical axis is the part's thickness; the other two are what you see from above
+	table.sort(axes, function(a, b) return math.abs(a.dir.Y) < math.abs(b.dir.Y) end)
+	local long, short = axes[1], axes[2]
+	if long.length < short.length then long, short = short, long end
+	if short.length > Tuning.PERCH_MAX_WIDTH or long.length < short.length * Tuning.PERCH_MIN_LENGTH_RATIO then
+		return nil
+	end
+	local flat = horizontal(long.dir)
+	return flat.Magnitude > 0.1 and flat.Unit or nil
+end
+
+local function setPerchPart(part)
+	if part == perchPart then return end
+	perchPart = part
+	perchAxis = part and findBranchAxis(part) or nil
+end
+
 local function hasSurfaceBelow(point)
 	return workspace:Raycast(point, Vector3.new(0, -(point.Y - perchHeight + Tuning.PERCH_MAX_DROP), 0), standParams) ~= nil
 end
@@ -388,8 +416,10 @@ local function guardPerchEdge()
 		if isPerch(under.Instance) then
 			if not perchHeight then perchSafePos = pos end
 			perchHeight = pos.Y - rootHeight
+			setPerchPart(under.Instance)
 		else
 			perchHeight = nil
+			setPerchPart(nil)
 		end
 	end
 	if not perchHeight then return false end
@@ -420,8 +450,41 @@ local function guardPerchEdge()
 	return true
 end
 
+local function stopPerchFacing()
+	if perchFacing and Bird.humanoid then Bird.humanoid.AutoRotate = true end
+	perchFacing = nil
+end
+
+-- On a branch the bird looks straight out from whichever long side the camera points toward. Only the
+-- body turns; walking still follows the camera as usual.
+local function updatePerchFacing(dt)
+	if not perchAxis or not Bird.hasRoot() or not Bird.humanoid or Bird.humanoid.Health <= 0 then
+		stopPerchFacing()
+		return
+	end
+
+	local side = perchAxis:Cross(Vector3.yAxis).Unit
+	local cameraFlat = horizontal(Bird.lockedLook or camera.CFrame.LookVector) -- free-look holds the current side
+	local cameraDir = cameraFlat.Magnitude > 0.05 and cameraFlat.Unit or side
+	if perchFacing then
+		local current = perchFacing:Dot(side) >= 0 and side or -side -- the branch may have changed
+		perchFacing = cameraDir:Dot(current) < -Tuning.PERCH_FACE_FLIP_MARGIN and -current or current
+	else
+		perchFacing = cameraDir:Dot(side) >= 0 and side or -side
+	end
+	Bird.humanoid.AutoRotate = false
+
+	local rootCFrame = Bird.root.CFrame
+	local bodyFlat = horizontal(rootCFrame.LookVector)
+	if bodyFlat.Magnitude < 0.05 then return end
+	local step = signedYawAngle(bodyFlat.Unit, perchFacing) * damp(Tuning.PERCH_TURN_RESPONSE, dt)
+	Bird.root.CFrame = CFrame.new(rootCFrame.Position) * CFrame.fromAxisAngle(Vector3.yAxis, step) * rootCFrame.Rotation
+end
+
 local function resetPerch()
 	perchHeight, perchSafePos = nil, nil
+	setPerchPart(nil)
+	stopPerchFacing()
 end
 
 local function resetStandOffset()
@@ -439,6 +502,7 @@ return {
 	updateTarget = updateTarget,
 	groundWithin = groundWithin,
 	guardPerchEdge = guardPerchEdge,
+	updatePerchFacing = updatePerchFacing,
 	resetPerch = resetPerch,
 	resetStandOffset = resetStandOffset,
 }

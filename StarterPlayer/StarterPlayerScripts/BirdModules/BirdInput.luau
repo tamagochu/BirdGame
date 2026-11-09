@@ -48,6 +48,11 @@ local function getSwingInput()
 	return x
 end
 
+-- The default controls' raw move input (-Z = forward), or nil until they have loaded
+local function getMoveVector()
+	return controls and controls:GetMoveVector() or nil
+end
+
 local function holdHandler(key)
 	return function(_, actionState)
 		-- Begin = held; End/Cancel (including being unbound while held) = released
@@ -72,7 +77,7 @@ local function configureButton(name, title, position)
 end
 
 local function releaseHeldInputs()
-	inputState.boost, inputState.brake, inputState.freeLook = false, false, false
+	inputState.boost, inputState.brake = false, false
 end
 
 local function unbindTakeoff()
@@ -93,7 +98,6 @@ local function unbindFlightActions()
 	ContextActionService:UnbindAction(LAND_ACTION)
 	ContextActionService:UnbindAction(BOOST_ACTION)
 	ContextActionService:UnbindAction(BRAKE_ACTION)
-	ContextActionService:UnbindAction(FREELOOK_ACTION)
 	releaseHeldInputs()
 end
 
@@ -103,19 +107,20 @@ local function bindFlightActions()
 		Enum.KeyCode.LeftShift, Enum.KeyCode.W, Enum.KeyCode.ButtonR2)
 	ContextActionService:BindActionAtPriority(BRAKE_ACTION, holdHandler("brake"), true, ACTION_PRIORITY,
 		Enum.KeyCode.LeftControl, Enum.KeyCode.ButtonL2)
-	ContextActionService:BindActionAtPriority(FREELOOK_ACTION, holdHandler("freeLook"), true, ACTION_PRIORITY,
-		Tuning.FREELOOK_KEY, Enum.KeyCode.ButtonR3)
 	-- requestLanding decides whether the press does anything (pressing it again during the approach cancels it)
 	ContextActionService:BindActionAtPriority(LAND_ACTION, pressHandler(Bird.requestLanding), true, ACTION_PRIORITY,
 		Tuning.LAND_KEY, Enum.KeyCode.ButtonA)
 
 	configureButton(BOOST_ACTION, "Boost", BOOST_BUTTON_POS)
 	configureButton(BRAKE_ACTION, "Brake", BRAKE_BUTTON_POS)
-	configureButton(FREELOOK_ACTION, "Look", FREELOOK_BUTTON_POS)
 	configureButton(LAND_ACTION, "Land", LAND_BUTTON_POS)
 end
 
--- Works in every state, so it stays bound for the whole session
+-- Free-look and the debug toggle work in every state, so they stay bound for the whole session
+ContextActionService:BindActionAtPriority(FREELOOK_ACTION, holdHandler("freeLook"), true, ACTION_PRIORITY,
+	Tuning.FREELOOK_KEY, Enum.KeyCode.ButtonR3)
+configureButton(FREELOOK_ACTION, "Look", FREELOOK_BUTTON_POS)
+
 ContextActionService:BindActionAtPriority("BirdDebug", pressHandler(function()
 	Bird.debug = not Bird.debug
 	print("[Debug] " .. (Bird.debug and "on" or "off"))
@@ -124,6 +129,7 @@ end), false, ACTION_PRIORITY, Tuning.DEBUG_KEY)
 return {
 	inputState = inputState,
 	getSwingInput = getSwingInput,
+	getMoveVector = getMoveVector,
 	bindTakeoff = bindTakeoff,
 	unbindTakeoff = unbindTakeoff,
 	bindFlightActions = bindFlightActions,

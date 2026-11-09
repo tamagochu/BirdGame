@@ -4,10 +4,9 @@ local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local Tuning = require(script.Parent:WaitForChild("BirdTuning"))
 local Bird = require(script.Parent:WaitForChild("BirdState"))
-local State = Bird.State
 local player = Players.LocalPlayer
 
--- Flight HUD: plain orange text in the bottom left, shown in every state except Grounded.
+-- Debug HUD: plain orange text in the bottom left, shown while debug output is on (Tuning.DEBUG_KEY).
 -- Add/remove entries in HUD_LINES to change what's shown; they stack top to bottom.
 local HUD_COLOR = Color3.fromRGB(255, 140, 60)
 local HUD_LINE_HEIGHT = 38 -- vertical spacing between lines
@@ -37,9 +36,8 @@ local HUD_LINES = {
 		if not Bird.landTarget then return "target: -" end
 		return string.format("target: %d", math.floor((Bird.landTarget.rootPos - Bird.root.Position).Magnitude + 0.5))
 	end,
-	-- Debug: shows the current state while debug output is on
 	function()
-		return Bird.debug and "state: " .. Bird.state or ""
+		return "state: " .. Bird.state
 	end,
 }
 
@@ -61,7 +59,7 @@ end
 hud.Size = UDim2.fromOffset(280, #HUD_LINES * HUD_LINE_HEIGHT)
 
 RunService.RenderStepped:Connect(function()
-	local active = Bird.state ~= State.Grounded and Bird.hasRoot()
+	local active = Bird.debug and Bird.hasRoot()
 	gui.Enabled = active
 	if not active then return end
 

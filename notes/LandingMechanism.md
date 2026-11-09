@@ -1,168 +1,103 @@
-# Bird Flight: Targeted Landing Mechanism
+# Bird Flight: Targeted Landing and Perches
 
-Design notes for a dedicated landing: aim at a landable surface, press the Fly button (F / gamepad A / mobile button), and the bird follows a smooth curve to it and sets down. **Status:** the groundwork (ground-check filtering fix, runtime standing-offset measurement, test map, targeting and marker) is finished. The curve, feasibility check, Approaching state and hop are not built yet. See "Recommended steps" for the current plan and "Open questions" for the answers that shaped it. Paste this file next to `keepinmind.md` and the current script at the start of the implementation session. If this file and the script disagree, trust the script.
+Read `keepinmind.md` first. If these notes and the code disagree, trust the code. Code is in `BirdModules/BirdLanding.luau` and in `approachUpdate` in `BirdFlight.local.luau`. Settings are in the `Land` table in `BirdTuning.luau`.
 
-## Goal
+## What the player does
 
-Aim at a landable surface (ground, branch, ledge), press the button, and the bird flies to it, slows, flares and settles onto it. It should be smooth and readable, never a crash or an orbit around the target. If the landing is not possible, the player gets clear feedback saying why.
+Aim the camera at a landable surface. A disk appears on it: green means reachable, red means not.
 
-## Decisions made
-
-- **Two ways to mark a surface as landable**, both feeding one targeting function:
-  - **Terrain by material:** a raycast hit on terrain is landable if `result.Material` is in `LAND_MATERIALS` (for example Grass, Mud, Sand, Ground; rock and snow excluded).
-  - **Tagged parts for branches and ledges:** `CollectionService` tag `Perch` on a BasePart, or on a Model or Folder (all BaseParts inside count). Ground can also be covered with tagged parts if the material rule is not precise enough.
-- **Aim = camera look vector with aim-snap.** The camera ray is the main aim. If it does not hit a valid surface, the nearest valid surface inside a cone of `LAND_SNAP_ANGLE` around it is used. This keeps it different from a plain cursor aim and makes thin branches and gamepad/touch aiming forgiving.
-- **Input: reuse the takeoff button.** While flying, the same keys act as Land: F, gamepad A, and the mobile button (titled "Land" instead of "Fly", same position). The same button pressed again during the approach cancels it. Q is no longer used.
-- **Navigation: approach B, a cubic Bezier curve.** Chosen to guarantee arrival and look like a real landing. Approach A (reusing the steering toward a point) is dropped.
-- **Rejection with feedback.** If the landing is not feasible, the marker turns red and shows the reason: **"Too close"** or **"Too fast"** (a third, **"Blocked"**, is proposed below).
-- **Dedicated hop:** Land is also accepted in **Takeoff**, so a bird standing on a perch can take off and land on a nearby perch. It is still ignored in Looping. A short lockout (`LAND_MIN_AIR_TIME`, about 0.3 s from the start of Takeoff) stops a double-tap on F from taking off and instantly landing or cancelling.
-- **Custom rig, about 5 studs tall:** the standing height is **measured at runtime**, not computed from `HipHeight`. See "Standing offset".
-- **No animations yet:** the flare is only the nose-up pitch blend in `orient`. The Approaching state keeps a clearly marked hook for wing animation later.
-- The existing **Landing** state (touch the ground while gliding, then skid) stays as it is. Targeted landing is a separate path.
+- **In the air:** Q (gamepad A, mobile "Land") flies a smooth curve to the spot. Pressing it again cancels back to Gliding. Accepted in Gliding, and in Takeoff after `Land.MIN_AIR_TIME`. Ignored while Looping.
+- **On the ground or during a skid:** Q (gamepad X, mobile "Hop") hops to the spot. With a red marker or no target it does nothing.
+- **F only takes off**, and never lands or hops. This was a deliberate choice, because the camera often points at nearby ground.
+- With debug on (key 0), pressing on a red marker prints the reason to Output: `Too close`, `Behind you`, `Turn too sharp` or `Blocked`.
 
 ## Marking surfaces
 
-- Marker parts (tagged invisible parts) must be: `Anchored = true`, `Transparency = 1`, `CanCollide = false`, `CanTouch = false`, **`CanQuery = true`** (raycasts skip parts with `CanQuery` off). Use a few large flat parts per area rather than many small ones. Tags are metadata and cost nothing; the raycasts are the only cost.
-- The marker part only says "this area is landable". The bird stands on the real surface, found by a second raycast straight down from slightly above the hit point.
-- Branches should have collision and enough width for the character to stand (see open questions).
+A surface is landable if it is terrain with a material in `Land.MATERIALS`, or a part with the `Perch` tag on itself or any ancestor. Tagging a Folder or Model covers everything inside it.
 
-## Targeting
+The aim ray can hit invisible, non-colliding Perch parts, but the bird always stands on a real `CanCollide` surface, found by a second ray straight down. Surfaces steeper than `Land.MAX_SLOPE` are rejected, and only top surfaces work.
 
-Run each frame while in **Gliding or Takeoff** (throttling to about 20 Hz is fine if it costs too much):
+## Building trees
 
-1. Cast from the camera along its look vector, max range `LAND_TARGET_RANGE`, with the character and the target marker filtered out, water ignored.
-2. A hit is **landable** if it is terrain with a material in `LAND_MATERIALS`, or the instance (or an ancestor) has the `Perch` tag.
-3. If the centre ray is not landable, **aim-snap:** cast `LAND_SNAP_RAYS` extra rays on a ring at `LAND_SNAP_ANGLE` around the look vector (and optionally an inner ring). Of the landable hits, take the one whose direction is closest to the look vector.
-4. Find the **standing spot**: cast down from slightly above the hit point and use that hit. The bird lands on top surfaces, never on the side of a branch.
-5. Reject if the surface normal is more than `LAND_MAX_SLOPE` from straight up (no feedback needed, just no marker).
-6. Run the **feasibility check** (below) and show the marker: green if feasible, red with the reason if not.
+Recommended setup: the Blender mesh is only for looks, and simple invisible parts handle landing.
 
-The root part's target position is the spot lifted by the **measured standing offset** (see below).
+```
+Tree (Model)
+├─ TreeMesh (CanCollide off)
+├─ TrunkCollider (invisible, CanCollide on)
+└─ Perches (Folder, tagged Perch)
+    └─ flat invisible blocks along the branch tops (CanCollide on, CanQuery on)
+```
 
-### Standing offset
-The bird is a custom rig about 5 studs tall, so the `humanoid.HipHeight + root.Size.Y / 2` formula is not used. While Grounded, the script raycasts down from the root and stores the distance from the root to the surface. The landing uses that stored value, which works for any rig (R6, R15 or custom). Check `GROUND_CHECK_DIST` (4) against this measured offset: if the offset is under 4, normal skid landings trigger too early.
+- Real mesh branches often have collision steeper than 35°, which gives red markers and bumpy standing.
+- Tags can't come from Blender. Add them in Studio. Script Sync ignores tags, so avoid putting them on scripts.
+- Keep leaves `CanCollide` off, or they block approach paths.
+- Keep the outer side of perches clear. The bird arrives on a shallow 15° descent and needs a gap of `Land.PATH_RADIUS`.
+- Branch tops should be at least about 3 studs wide. The bird is about 5 studs tall. On a round cylinder only about 57% of the diameter passes the slope check.
 
-## Bezier curve landing
+## Approach curve
 
-### What it is
-A cubic Bezier is a smooth path defined by four control points. `curve(t)` returns a point for `t` from 0 to 1. The path starts at P0 heading toward P1 and ends at P3 arriving from the direction of P2. P1 and P2 only pull the path, it does not pass through them. If all four points are on one line, the curve is a straight line.
+A cubic bezier from the root to where the root ends up when standing (the surface plus the measured stand offset).
 
-### Control points
-- **P0:** the bird's position.
-- **P1:** `P0 + birdHeading3D * handle1`. The curve leaves along the bird's current flight direction, so the handoff from Gliding is smooth.
-- **P2:** `P3 - approachDir * handle2 + up * h`. The curve comes in along the approach direction, above the spot, so the last stretch is a shallow downward glide (`LAND_GLIDE_SLOPE`).
-- **P3:** the standing spot (root position).
-- `handle1` and `handle2` are fractions of the straight distance P0 to P3 (start with about 0.35 each).
-- **approachDir:** for ground and wide surfaces, the horizontal direction from the bird to the spot. For thin branches, the branch's long axis, choosing the end direction closest to the bird's heading (can be added as polish).
+- **P1** continues the bird's current direction. **P2** sits behind the spot along a shallow descent (`Land.APPROACH_PITCH`). Handle lengths are fractions of the distance.
+- A **hop** is the same curve, but starts at `Land.HOP_PITCH` upward toward the target at `TAKEOFF_START_SPEED`. It skips the angle and turn-rate checks.
+- The curve is sampled into an arc-length table. It is checked when shown and again on the button press.
 
-### Following the curve
-- On start, sample the curve into a table of `BEZIER_SAMPLES` points with cumulative arc length. Total length is `L`.
-- Track distance travelled `s`. Convert `s` to `t` by lookup in the table, so speed along the path is steady regardless of how the curve is parameterised.
-- **Speed profile** (constant deceleration): `v(s) = sqrt(vEnd^2 + (v0^2 - vEnd^2) * (L - s) / L)`, where `v0` is the speed at Q and `vEnd` is `SETTLE_SPEED`. Never go below `SETTLE_SPEED` until the last `LAND_ARRIVE_DIST` studs, then ease to a stop.
-- **Movement:** keep the existing movers. Set `linearVelocity.VectorVelocity = tangent * v + (curvePoint - root.Position) * k` so the bird is pulled back onto the curve if physics nudges it.
-- **Orientation:** `orient` is built from the tangent. Blend in `FLARE_PITCH` (nose up) over the last `FLARE_LENGTH` studs. Level the wings. Optional bank from curvature.
-- Update `orient`, `currentDir` and `speed` every frame during the approach, so a cancel can hand straight back to Gliding.
-- **Arrival:** at the end, place the character upright at the spot facing the approach heading, zero velocity, then Grounded. No skid.
+**Rejected when:** closer than `Land.MIN_DISTANCE`, more than `Land.MAX_TURN_ANGLE` from the nose, too tight for `Land.MAX_TURN_RATE`, or a sphere along the path hits something. Targets within `Land.FRONT_ANGLE` of the nose can be as close as `Land.FRONT_MIN_DISTANCE` and skip the turn check within `Land.FRONT_RANGE`. The sphere radius always stays below the stand offset, or it would hit the landing surface.
 
-### Feasibility check (done once, when the target is shown and again when the button is pressed)
-Build the curve, then check, in this order:
+## Flying the approach
 
-1. **Too close (turn too sharp).** Sample the curve for its tightest curvature. The tightest turn radius is `1 / maxCurvature`. The bird's current turn radius is `speed / (MAX_YAW_RATE * authority)` (about 25 studs at cruise; `authority = clamp(speed / CRUISE_SPEED, MIN_TURN_AUTHORITY, 1)`). Reject if the curve's radius is smaller than the bird's radius times `LAND_TURN_MARGIN`. This also catches targets behind the bird, and very close targets off to the side.
-2. **Too fast (cannot slow down in time).** Required deceleration is `(v0^2 - vEnd^2) / (2 * L)`. Reject if it is over `LAND_MAX_DECEL`. With the starting values, at cruise (40) this needs about 40 studs of curve, at boost (60) about 90. The player can brake (Ctrl) and try again.
-3. **Blocked (proposed).** Raycast between consecutive curve samples, ignoring the character and the target perch near the end. If anything solid is in the way, reject with "Blocked".
+- **Speed** is a function of progress along the curve, not eased over time. It starts exactly at entry speed, ends exactly at `Land.TOUCHDOWN_SPEED`, and slows over the whole curve. Birds slower than `Land.MIN_APPROACH_SPEED` speed up early, so a landing from a brake or hop doesn't crawl.
+- **Flare** equals the descent angle, so the nose is level at touchdown and standing upright causes no visible snap.
+- **Banking** is measured from the curve just ahead, not between frames, so a frame spike can't kick it.
+- **Touchdown:** the approach ends at the end of the curve, or within `Land.TOUCHDOWN_MARGIN` of standing height late in the curve. A targeted landing keeps full speed into the skid (`APPROACH_SKID_SPEED_FACTOR = 1`), so there is no sudden change of speed. Skids from an ordinary ground hit keep half.
+- If the bird ends up more than `Land.MAX_PATH_ERROR` from the curve, the approach cancels to Gliding.
+- Boosted landings on short curves brake hard. That is the cost of always reaching touchdown speed.
 
-**Hop note:** during Takeoff the speed starts at 8 studs/s, so the bird's turn radius is small (about 10 studs) and nearby branches should pass the check. Takeoff points up at least `TAKEOFF_PITCH`, so a perch lower than the bird, or directly beside it, may still read "Too close". Tune that in Studio before adding a special rule.
+## Perch edge guard
 
-Cheap improvement for later: if the check fails, retry with a different handle length (for example 0.25 and 0.5) and use the first one that passes, before showing a rejection.
+While Grounded or Landing, on a Perch-tagged surface, the bird can't walk, jump or skid off. It runs in `PreSimulation`, right before physics, in `guardPerchEdge`.
 
-## Feedback
+- It looks `PERCH_EDGE_MARGIN` ahead along the movement. If there's nothing to stand on within `PERCH_MAX_DROP`, the bird is held back.
+- Coming in at an angle, it slides along the edge. Walking straight at the edge or into a corner, it stops.
+- Stepping onto other ground at about the same height is allowed, so tagged ground patches don't trap the bird.
+- Lower `PERCH_EDGE_MARGIN` if thin branches feel too tight.
 
-- Marker (client-side part, `CanQuery = false`): a ring or disk at the standing spot, **green** when feasible, **red** when rejected. A BillboardGui text on it shows "Too close", "Too fast" or "Blocked".
-- Whether the text shows continuously or only on a button press is still a tuning choice. Start with continuous on the marker, plus a short flash if the button is pressed while red.
-- Pressing the button while there is no marker at all (nothing landable in aim): do nothing.
+## Perch facing
 
-## New state
+On a branch-shaped Perch the bird looks straight out from one of the long sides, never along the branch toward its tip or the trunk. Walking still follows the camera, so it appears to shuffle sideways. `updatePerchFacing` turns off `Humanoid.AutoRotate` and turns the root itself.
 
-One new state, added to the state machine. Existing states are unchanged.
+- The side is whichever one the camera points toward. Turning the camera around swaps it, with `PERCH_FACE_FLIP_MARGIN` stopping flicker when the camera looks along the branch. Holding free-look (C) keeps the current side.
+- The branch direction comes from the part's own shape: the longer of the two axes seen from above. So each branch or perch block must be its own part, and rotated parts work.
+- Parts wider than `PERCH_MAX_WIDTH` or not `PERCH_MIN_LENGTH_RATIO` times longer than wide aren't branches, so the bird turns normally on them.
 
-| State | What it owns | Leaves when |
-|---|---|---|
-| Approaching | Following the stored curve, speed profile, flare, no loops, no ground-contact landing check | Reaches the end, then Grounded (placed upright). Button pressed again, then Gliding. Death or respawn, then Grounded |
+## Stand offset
 
-Rules that follow:
+The distance from root to surface is measured at runtime while Grounded, so any rig works. Until measured, it falls back to `HipHeight + root.Size.Y / 2`.
 
-- The Land action is accepted in **Gliding** and in **Takeoff** (after `LAND_MIN_AIR_TIME`) with a feasible target. It is ignored (sunk) in Looping and during the first `LAND_MIN_AIR_TIME` of Takeoff.
-- Approaching counts as a flight state (`IN_FLIGHT`), so the movers, flight controls and FOV tween are set up and torn down the same way. Gliding to Approaching keeps them; Approaching to Grounded runs the normal teardown.
-- Approaching has its **own update**, not `flightUpdate`: it skips steering (`updateAttitude`, `getTargetDir`, `updateSpeed`), the landing check and the A/D swing. It still does the root-alive check and eases the FOV to normal.
-- The target (spot, approach direction, curve table) is **stored** when the button is pressed, so free-look and camera movement do not affect it. Boost and brake are ignored (nothing reads them).
-- If the current Settling flare needs its own animation later, split the last stretch into a separate Settling state. Not needed for now.
-- Cancel always goes to **Gliding**, even if the approach started from Takeoff (kept simple on purpose). It keeps the current speed and direction: set `orient` from the tangent and carry `speed` over, set `birdHeading`, and reset `loopCooldownUntil`.
+## Current decisions
 
-## Code touchpoints
+- Top surfaces only. No clinging or hanging.
+- Anchored perches only.
+- No retargeting mid-approach: cancel, then aim again.
+- Obstacles reject the landing. The bird doesn't steer around them.
+- Camera stays free during the approach.
 
-| Area | Change |
-|---|---|
-| Tuning | New constants (see below) |
-| Input | New `LAND_ACTION` bound in `bindFlightActions` (and unbound in `unbindFlightActions`) with `TOGGLE_KEY` and `ButtonA`, title "Land" at `TAKEOFF_BUTTON_POS`, handler calls `requestLanding()` and returns Sink. The takeoff action is unbound while flying, so there is no conflict |
-| State table | Add `Approaching` (enter, exit, update) and add it to `IN_FLIGHT` |
-| `flightUpdate` | Landing check runs only in Gliding and Looping (today it is skipped only in Takeoff). Call the targeting function each frame in Gliding and Takeoff |
-| New functions | `updateTarget()` (raycasts, snap, spot), `buildCurve()`, `checkFeasible()`, `requestLanding()`, `approachUpdate(dt)` |
-| Marker | Create once, reuse; filter it out of the targeting raycast |
-| HUD | Optional line for the target distance |
-| Notes | Update `keepinmind.md` when built |
+## Test list
 
-## Proposed tuning constants (all guesses, tune in Studio)
+1. Land on grass from far away: it follows the curve, slows, flares and sets down. Takeoff works afterwards.
+2. Aim at an untagged part: no marker, and Q does nothing.
+3. Aim slightly off a thin branch: aim-snap finds it and the bird lands on top.
+4. Land on a branch very close in front.
+5. Aim at a spot behind or blocked: red marker, and the reason prints with debug on.
+6. Press Q mid-approach: cancels to Gliding without a jerk.
+7. Hop branch to branch and along the ground, including to a lower branch.
+8. On a perch, walk into an edge straight on and at an angle, jump near an edge, and land with a skid toward an edge.
+9. Step from a tagged patch onto untagged ground at the same height.
+10. Die during an approach: respawn is grounded and flying still works.
 
-| Constant | Starting value | Meaning |
-|---|---|---|
-| `LAND_TARGET_RANGE` | 300 | Max aim distance in studs |
-| `LAND_MAX_SLOPE` | 35° | Max surface tilt from flat |
-| `LAND_MATERIALS` | Grass, Mud, Sand, Ground | Terrain materials that count as landable |
-| `LAND_SNAP_ANGLE` | 12° | Aim-snap cone half-angle |
-| `LAND_SNAP_RAYS` | 8 | Extra rays on the snap ring |
-| `LAND_GLIDE_SLOPE` | 15° | Slope of the last stretch of the approach |
-| `BEZIER_SAMPLES` | 32 | Points in the arc-length table |
-| `LAND_TURN_MARGIN` | 1.2 | Safety factor on the bird's turn radius |
-| `LAND_MAX_DECEL` | 20 | Max deceleration (studs/s^2) the approach may need |
-| `SETTLE_SPEED` | 5 | Speed at the end of the curve |
-| `FLARE_PITCH` | 25° | Nose-up angle at the end |
-| `FLARE_LENGTH` | 15 | Studs before the end where the flare begins |
-| `LAND_ARRIVE_DIST` | 0.5 | Distance to the end that counts as arrived |
-| `LAND_MIN_AIR_TIME` | 0.3 s | Time after Takeoff starts before Land is accepted |
-| `LAND_MIN_BRANCH_WIDTH` | 2 | Minimum top-surface width of a landable branch, in studs (raised from 1.5 for the 5-stud bird) |
+## Not built yet
 
-## Proposed defaults (not confirmed yet, say if you disagree)
-
-- Top surfaces only. No clinging to walls or hanging from beams.
-- Anchored perches only. No moving or unanchored parts.
-- No retargeting mid-approach: press again to cancel, then aim at something else.
-- Camera stays free during the approach (like free-look).
-- Obstacles: reject up front with "Blocked", instead of steering around them.
-
-## Open questions
-
-Answered:
-
-1. **Landable terrain materials:** Grass, Mud, Sand, Ground (assumed). Rock and snow are excluded.
-2. **Perch-to-perch hop:** a **dedicated hop**. Land works from a perch right after takeoff starts (Land accepted in Takeoff, see "Decisions made").
-3. **Feedback details (assumed):** text shown continuously on the marker, plus a short flash if Land is pressed while red. A target behind the bird still reads "Too close" (rename it, for example "Behind you", if that confuses).
-4. **Thin branches:** the bird is a custom rig about 5 studs tall, so the minimum top-surface width is about 2 studs (`LAND_MIN_BRANCH_WIDTH`). The bird faces along the branch's long axis (later polish step).
-5. **Landing animation:** none yet. Use a simple pose for now (nose-up flare in `orient`). A marked hook for wing animation is left in Approaching.
-6. **FOV and HUD during landing (assumed):** the FOV eases back to normal during the approach, and the HUD gets a target-distance line.
-
-Still open: none that block the build. Tuning questions for Studio: whether close or low perches read "Too close" too often during a hop, and whether `GROUND_CHECK_DIST` needs to change after the standing-offset measurement.
-
-## Recommended steps
-
-Done (steps 0 to 2 of the earlier plan):
-
-- Saved a Studio version, fixed the ground-check filtering (`RespectCanCollide`) and added the runtime standing-offset measurement.
-- Test map: grass patch, thick tagged branch, thin tagged branch, rock or snow patch, untagged control part.
-- Targeting and marker only (green marker), with Land bound and doing nothing.
-
-Next:
-
-4. **Curve and feasibility:** `buildCurve` and `checkFeasible`, with the red marker and the reason text. Draw the curve with debug parts to check its shape. Test from far, near, behind, to the side, while boosting, and during Takeoff.
-5. **Approaching state:** follow the curve with the speed profile (riskiest step, test before polish). It should arrive without orbiting or overshooting. Then flare (nose-up pitch blend only) and upright placement at the measured standing offset, then Grounded. Check that the takeoff control works again.
-6. **Cancel, hop and edge cases:** cancel mid-approach (always back to Gliding), the hop from a perch, `LAND_MIN_AIR_TIME`, die mid-approach, Land in Looping, unlandable surfaces, thin branches, blocked paths. Then update `keepinmind.md` and this file.
-7. **Polish (later):** wing animation (use the hook), sound, marker styling, retrying with other handle lengths, branch facing.
+- Wing animation and sound for the flare.
+- Retrying a failed curve with other handle lengths before showing red.
+- Player-facing feedback for why a marker is red. It is debug-only by choice.

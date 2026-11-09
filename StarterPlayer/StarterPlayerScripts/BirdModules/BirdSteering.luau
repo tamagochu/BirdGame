@@ -7,7 +7,7 @@ local BirdInput = require(script.Parent:WaitForChild("BirdInput"))
 local State = Bird.State
 local clamp01, lerp, damp = BirdMath.clamp01, BirdMath.lerp, BirdMath.damp
 local horizontal, signedYawAngle, elevation = BirdMath.horizontal, BirdMath.signedYawAngle, BirdMath.elevation
-local inputState, getSwingInput = BirdInput.inputState, BirdInput.getSwingInput
+local inputState, getSwingInput, getMoveVector = BirdInput.inputState, BirdInput.getSwingInput, BirdInput.getMoveVector
 
 local camera = workspace.CurrentCamera
 
@@ -128,13 +128,29 @@ local function updateAttitude(dt, targetDir)
 	return dt > 0 and (yawStepBird + yawStepWorld) / dt or 0
 end
 
--- Where the bird wants to point: the camera direction (or the locked free-look heading), swung by A/D.
-local function getTargetDir()
+-- While free-look is held, remembers where the camera was pointing when it started
+local function updateLockedLook()
 	if inputState.freeLook then
 		Bird.lockedLook = Bird.lockedLook or camera.CFrame.LookVector
 	else
 		Bird.lockedLook = nil
 	end
+end
+
+-- Free-look on the ground: walking follows the remembered direction instead of the moving camera.
+-- Must run after the default controls have moved the character this frame, so it can replace their move.
+local function applyGroundFreeLook()
+	updateLockedLook()
+	local moveVector = getMoveVector()
+	if not Bird.lockedLook or not moveVector or not Bird.humanoid or Bird.humanoid.Health <= 0 then return end
+	local flat = horizontal(Bird.lockedLook)
+	if flat.Magnitude < 0.05 then return end
+	Bird.humanoid:Move(CFrame.lookAt(Vector3.zero, flat):VectorToWorldSpace(moveVector), false)
+end
+
+-- Where the bird wants to point: the camera direction (or the locked free-look heading), swung by A/D.
+local function getTargetDir()
+	updateLockedLook()
 
 	local baseLook = Bird.lockedLook or camera.CFrame.LookVector
 	-- Early in Takeoff, a camera below the horizon only steers the heading but can't pull the
@@ -185,4 +201,5 @@ return {
 	updateAttitude = updateAttitude,
 	getTargetDir = getTargetDir,
 	updateSpeed = updateSpeed,
+	applyGroundFreeLook = applyGroundFreeLook,
 }
