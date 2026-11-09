@@ -1,0 +1,125 @@
+-- BirdInput: keyboard, gamepad and touch bindings.
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local ContextActionService = game:GetService("ContextActionService")
+local Tuning = require(script.Parent:WaitForChild("BirdTuning"))
+local Bird = require(script.Parent:WaitForChild("BirdState"))  local player = Players.LocalPlayer 
+--------------------------------------------------------------------------------
+-- Input
+-- Keyboard, gamepad and touch buttons all go through ContextActionService and write into
+-- inputState; the flight code only reads inputState. A/D swing comes from the default PlayerModule
+-- move vector, so it works the same on keyboard (A/D), gamepad (left stick) and mobile (thumbstick).
+--------------------------------------------------------------------------------
+
+local LAND_ACTION = "BirdLand"
+local TAKEOFF_ACTION = "BirdTakeoff"
+local HOP_ACTION = "BirdHop"
+local BOOST_ACTION = "BirdBoost"
+local BRAKE_ACTION = "BirdBrake"
+local FREELOOK_ACTION = "BirdFreeLook"
+local ACTION_PRIORITY = Enum.ContextActionPriority.High.Value
+
+-- Touch button layout (guesses; tweak to taste). Only shown on touch devices.
+local TAKEOFF_BUTTON_POS = UDim2.new(1, -180, 1, -150)
+local BOOST_BUTTON_POS = UDim2.new(1, -180, 1, -150)
+local BRAKE_BUTTON_POS = UDim2.new(1, -260, 1, -90)
+local LAND_BUTTON_POS = UDim2.new(1, -260, 1, -250) -- must not overlap Boost (Fly and Boost share a spot)
+local FREELOOK_BUTTON_POS = UDim2.new(1, -260, 1, -170)
+
+local inputState = {boost = false, brake = false, freeLook = false}
+local controls -- PlayerModule controls, loaded in the background
+
+task.spawn(function()
+	local ok, result = pcall(function()
+		return require(player:WaitForChild("PlayerScripts"):WaitForChild("PlayerModule")):GetControls()
+	end)
+	if ok then controls = result end
+end)
+
+-- -1 (left) .. +1 (right)
+local function getSwingInput()
+	if controls then
+		return math.clamp(controls:GetMoveVector().X, -1, 1)
+	end
+	local x = 0 -- fallback until the controls have loaded
+	if UserInputService:IsKeyDown(Enum.KeyCode.D) then x += 1 end
+	if UserInputService:IsKeyDown(Enum.KeyCode.A) then x -= 1 end
+	return x
+end
+
+local function holdHandler(key)
+	return function(_, actionState)
+		-- Begin = held; End/Cancel (including being unbound while held) = released
+		inputState[key] = actionState == Enum.UserInputState.Begin
+		return Enum.ContextActionResult.Pass
+	end
+end
+
+-- Runs onPress when the button goes down. Always sinks the input, which also keeps gamepad A from jumping.
+local function pressHandler(onPress)
+	return function(_, actionState)
+		if actionState == Enum.UserInputState.Begin then
+			onPress()
+		end
+		return Enum.ContextActionResult.Sink
+	end
+end
+
+local function configureButton(name, title, position)
+	ContextActionService:SetTitle(name, title)
+	ContextActionService:SetPosition(name, position)
+end
+
+local function releaseHeldInputs()
+	inputState.boost, inputState.brake, inputState.freeLook = false, false, false
+end
+
+local function unbindTakeoff()
+	ContextActionService:UnbindAction(TAKEOFF_ACTION)
+	ContextActionService:UnbindAction(HOP_ACTION)
+end
+
+local function bindTakeoff()
+	ContextActionService:BindActionAtPriority(TAKEOFF_ACTION, pressHandler(Bird.requestTakeoff), true, ACTION_PRIORITY,
+		Tuning.TOGGLE_KEY, Enum.KeyCode.ButtonA)
+	configureButton(TAKEOFF_ACTION, "Fly", TAKEOFF_BUTTON_POS)
+	ContextActionService:BindActionAtPriority(HOP_ACTION, pressHandler(Bird.requestHop), true, ACTION_PRIORITY,
+		Tuning.LAND_KEY, Enum.KeyCode.ButtonX)
+	configureButton(HOP_ACTION, "Hop", LAND_BUTTON_POS) -- Land is never bound at the same time
+end
+
+local function unbindFlightActions()
+	ContextActionService:UnbindAction(LAND_ACTION)
+	ContextActionService:UnbindAction(BOOST_ACTION)
+	ContextActionService:UnbindAction(BRAKE_ACTION)
+	ContextActionService:UnbindAction(FREELOOK_ACTION)
+	releaseHeldInputs()
+end
+
+local function bindFlightActions()
+	releaseHeldInputs()
+	ContextActionService:BindActionAtPriority(BOOST_ACTION, holdHandler("boost"), true, ACTION_PRIORITY,
+		Enum.KeyCode.LeftShift, Enum.KeyCode.W, Enum.KeyCode.ButtonR2)
+	ContextActionService:BindActionAtPriority(BRAKE_ACTION, holdHandler("brake"), true, ACTION_PRIORITY,
+		Enum.KeyCode.LeftControl, Enum.KeyCode.ButtonL2)
+	ContextActionService:BindActionAtPriority(FREELOOK_ACTION, holdHandler("freeLook"), true, ACTION_PRIORITY,
+		Tuning.FREELOOK_KEY, Enum.KeyCode.ButtonR3)
+	-- requestLanding decides whether the press does anything (pressing it again during the approach cancels it)
+	ContextActionService:BindActionAtPriority(LAND_ACTION, pressHandler(Bird.requestLanding), true, ACTION_PRIORITY,
+		Tuning.LAND_KEY, Enum.KeyCode.ButtonA)
+
+	configureButton(BOOST_ACTION, "Boost", BOOST_BUTTON_POS)
+	configureButton(BRAKE_ACTION, "Brake", BRAKE_BUTTON_POS)
+	configureButton(FREELOOK_ACTION, "Look", FREELOOK_BUTTON_POS)
+	configureButton(LAND_ACTION, "Land", LAND_BUTTON_POS)
+end
+
+return {
+	inputState = inputState,
+	getSwingInput = getSwingInput,
+	bindTakeoff = bindTakeoff,
+	unbindTakeoff = unbindTakeoff,
+	bindFlightActions = bindFlightActions,
+	unbindFlightActions = unbindFlightActions,
+}
