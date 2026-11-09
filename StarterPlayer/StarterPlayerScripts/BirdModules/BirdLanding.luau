@@ -91,6 +91,21 @@ local function groundCheckDist()
 	return math.max(Tuning.GROUND_CHECK_DIST, getStandOffset() + 1)
 end
 
+-- A part's axes as seen from above: long and short (each {length, dir}), then its thickness
+local function perchFootprint(part)
+	local size, cf = part.Size, part.CFrame
+	local axes = {
+		{length = size.X, dir = cf.RightVector},
+		{length = size.Y, dir = cf.UpVector},
+		{length = size.Z, dir = cf.LookVector},
+	}
+	-- The most vertical axis is the part's thickness; the other two are what you see from above
+	table.sort(axes, function(a, b) return math.abs(a.dir.Y) < math.abs(b.dir.Y) end)
+	local long, short = axes[1], axes[2]
+	if long.length < short.length then long, short = short, long end
+	return long, short, axes[3]
+end
+
 local function isPerch(instance)
 	while instance and instance ~= workspace do
 		if CollectionService:HasTag(instance, Land.TAG) then return true end
@@ -128,12 +143,24 @@ end
 
 -- The real surface to stand on: straight down from just above the aimed point (nudged into the
 -- surface, so aiming at the side of a branch still finds its top). Rejects steep surfaces.
-local function findStandingSpot(hit)
-	local origin = hit.Position - hit.Normal * 0.1 + Vector3.yAxis * Land.SPOT_LIFT
+local function standingSpotBelow(origin)
 	local result = workspace:Raycast(origin, Vector3.new(0, -(Land.SPOT_LIFT + Land.SPOT_DROP), 0), standParams)
 	if not result then return nil end
 	if math.acos(math.clamp(result.Normal.Y, -1, 1)) > Land.MAX_SLOPE then return nil end
 	return result
+end
+
+local function findStandingSpot(hit)
+	return standingSpotBelow(hit.Position - hit.Normal * 0.1 + Vector3.yAxis * Land.SPOT_LIFT)
+end
+
+local function makeTarget(hitPos, spot)
+	return {
+		hitPos = hitPos,
+		spot = spot.Position,
+		normal = spot.Normal,
+		rootPos = spot.Position + Vector3.yAxis * getStandOffset(), -- where the root ends up when standing
+	}
 end
 
 -- One aim ray -> a full target, or nil if it does not lead to a valid landing spot
@@ -142,18 +169,13 @@ local function evaluateRay(origin, direction)
 	if not hit or not isLandable(hit) then return nil end
 	local spot = findStandingSpot(hit)
 	if not spot then return nil end
-	return {
-		hitPos = hit.Position,
-		spot = spot.Position,
-		normal = spot.Normal,
-		rootPos = spot.Position + Vector3.yAxis * getStandOffset(), -- where the root ends up when standing
-	}
+	return makeTarget(hit.Position, spot)
 end
 
 -- Centre ray first. If it finds nothing landable, aim-snap: rays on two rings around the look
 -- vector, and the valid hit closest (in angle) to the look vector wins.
 local SNAP_RING_SCALES = {0.5, 1}
-local function scanForTarget()
+local function scanAimRays()
 	local origin, look = camera.CFrame.Position, camera.CFrame.LookVector
 	local target = evaluateRay(origin, look)
 	if target then return target end
@@ -284,6 +306,108 @@ local function buildLandingPlan(target)
 	return plan
 end
 
+-- All parts that count as perches: tagged parts and every part inside a tagged Model or Folder
+local perchParts = {}
+local nextPerchListTime = 0
+local function getPerchParts()
+	local now = os.clock()
+	if now < nextPerchListTime then return perchParts end
+	nextPerchListTime = now + Land.PERCH_LIST_REFRESH
+	table.clear(perchParts)
+	for _, tagged in CollectionService:GetTagged(Land.TAG) do
+		if tagged:IsDescendantOf(workspace) then
+			if tagged:IsA("BasePart") then table.insert(perchParts, tagged) end
+			for _, descendant in tagged:GetDescendants() do
+				if descendant:IsA("BasePart") then table.insert(perchParts, descendant) end
+			end
+		end
+	end
+	return perchParts
+end
+
+-- The point on a part's top face closest to the aim ray, kept away from its tips and sides.
+-- Measured along the whole part, so a thin branch can't slip between rays.
+local function closestTopPoint(part, origin, look)
+	local long, short, thickness = perchFootprint(part)
+	local up = thickness.dir.Y >= 0 and thickness.dir or -thickness.dir
+	local center = part.Position + up * (thickness.length / 2)
+
+	-- Along the length: closest approach between the aim ray and the part's centre line
+	local toCenter = center - origin
+	local alignment = long.dir:Dot(look)
+	local denominator = 1 - alignment * alignment
+	local along = -long.dir:Dot(toCenter)
+	if denominator > 1e-4 then
+		along = (alignment * look:Dot(toCenter) - long.dir:Dot(toCenter)) / denominator
+	end
+	local halfLength = math.max(0, long.length / 2 - Land.PERCH_EDGE_INSET)
+	local point = center + long.dir * math.clamp(along, -halfLength, halfLength)
+
+	-- Across the width
+	local nearestOnRay = origin + look * math.max(0, (point - origin):Dot(look))
+	local halfWidth = math.max(0, short.length / 2 - Land.PERCH_EDGE_INSET)
+	return point + short.dir * math.clamp((nearestOnRay - point):Dot(short.dir), -halfWidth, halfWidth)
+end
+
+-- Can the camera see this point on the perch? (Something right at the point is the perch itself.)
+local function canSeePerchPoint(origin, point, part)
+	local hit = castTarget(origin, point - origin)
+	return not hit or hit.Instance == part or (hit.Position - point).Magnitude < 2
+end
+
+-- The best perch near the aim. Scores every perch by its angle from the aim, then runs the expensive
+-- checks on the best few. A reachable perch beats a closer one that isn't. The perch the bird is
+-- standing on is skipped: walking covers that, and it would otherwise win whenever you look down.
+local function scanPerches()
+	local origin, look = camera.CFrame.Position, camera.CFrame.LookVector
+	local lastPerch = Bird.landTarget and Bird.landTarget.perch
+
+	local candidates = {}
+	for _, part in getPerchParts() do
+		local reach = Land.TARGET_RANGE + part.Size.Magnitude / 2
+		if part ~= perchPart and part.Parent and (part.Position - origin).Magnitude <= reach then
+			local point = closestTopPoint(part, origin, look)
+			local toPoint = point - origin
+			if toPoint.Magnitude > 0.01 and toPoint.Magnitude <= Land.TARGET_RANGE then
+				local angle = math.acos(math.clamp(look:Dot(toPoint.Unit), -1, 1))
+				local score = angle - (part == lastPerch and Land.PERCH_STICKY_BONUS or 0)
+				if score <= Land.PERCH_SNAP_ANGLE then
+					table.insert(candidates, {part = part, point = point, score = score})
+				end
+			end
+		end
+	end
+	table.sort(candidates, function(a, b) return a.score < b.score end)
+
+	local firstBlocked
+	for i = 1, math.min(#candidates, Land.PERCH_MAX_CANDIDATES) do
+		local candidate = candidates[i]
+		local spot = canSeePerchPoint(origin, candidate.point, candidate.part)
+			and standingSpotBelow(candidate.point + Vector3.yAxis * Land.SPOT_LIFT)
+		if spot and math.abs(spot.Position.Y - candidate.point.Y) <= Land.PERCH_SPOT_TOLERANCE then
+			local target = makeTarget(candidate.point, spot)
+			target.perch = candidate.part
+			target.plan = buildLandingPlan(target)
+			if target.plan then return target end
+			firstBlocked = firstBlocked or target
+		end
+	end
+	return firstBlocked
+end
+
+-- Perches first. The aim rays cover ground, and are also used if every perch nearby is unreachable.
+local function scanForTarget()
+	local perchTarget = scanPerches()
+	if perchTarget and perchTarget.plan then return perchTarget end
+
+	local aimTarget = scanAimRays()
+	if aimTarget then
+		aimTarget.plan = buildLandingPlan(aimTarget)
+		if aimTarget.plan or not perchTarget then return aimTarget end
+	end
+	return perchTarget
+end
+
 local function setTarget(target)
 	Bird.landTarget = target
 	if not target then
@@ -318,11 +442,7 @@ local function updateTarget()
 	local now = os.clock()
 	if now < nextTargetTime then return end
 	nextTargetTime = now + 1 / (IN_FLIGHT[Bird.state] and Land.TARGET_HZ or Land.GROUND_TARGET_HZ)
-	local target = scanForTarget()
-	if target then
-		target.plan = buildLandingPlan(target) -- no plan = red marker, Land does nothing
-	end
-	setTarget(target)
+	setTarget(scanForTarget()) -- a target with no plan shows a red marker, and Land does nothing
 end
 
 -- Land pressed: start the approach if there is a reachable target in aim; pressing again during the
@@ -354,16 +474,7 @@ end
 
 -- The horizontal direction a part runs along, seen from above, or nil if it isn't long and narrow
 local function findBranchAxis(part)
-	local size, cf = part.Size, part.CFrame
-	local axes = {
-		{length = size.X, dir = cf.RightVector},
-		{length = size.Y, dir = cf.UpVector},
-		{length = size.Z, dir = cf.LookVector},
-	}
-	-- The most vertical axis is the part's thickness; the other two are what you see from above
-	table.sort(axes, function(a, b) return math.abs(a.dir.Y) < math.abs(b.dir.Y) end)
-	local long, short = axes[1], axes[2]
-	if long.length < short.length then long, short = short, long end
+	local long, short = perchFootprint(part)
 	if short.length > Tuning.PERCH_MAX_WIDTH or long.length < short.length * Tuning.PERCH_MIN_LENGTH_RATIO then
 		return nil
 	end

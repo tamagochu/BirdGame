@@ -17,6 +17,14 @@ A surface is landable if it is terrain with a material in `Land.MATERIALS`, or a
 
 The aim ray can hit invisible, non-colliding Perch parts, but the bird always stands on a real `CanCollide` surface, found by a second ray straight down. Surfaces steeper than `Land.MAX_SLOPE` are rejected, and only top surfaces work.
 
+## Targeting
+
+Tagged perches are scored directly instead of relying on rays hitting them, because thin branches slipped between rays and far-away ground beat nearby branches.
+
+1. `scanPerches` finds the point on each perch's top closest to the aim, and keeps those within `Land.PERCH_SNAP_ANGLE`. The perch already targeted gets `Land.PERCH_STICKY_BONUS`, so the marker doesn't drop off it. The perch being stood on is skipped.
+2. The best `Land.PERCH_MAX_CANDIDATES` are checked for visibility, standing spot and a flyable curve. Reachable beats closer.
+3. If no perch is reachable, `scanAimRays` (centre ray, then two rings of snap rays) covers terrain and anything else. A reachable result from it beats a red perch.
+
 ## Building trees
 
 Recommended setup: the Blender mesh is only for looks, and simple invisible parts handle landing.
@@ -98,6 +106,7 @@ The distance from root to surface is measured at runtime while Grounded, so any 
 
 ## Not built yet
 
+- Maybe make the ground not targetable while perched. Try this later, once there are more tree types to test it on.
 - Wing animation and sound for the flare.
 - Retrying a failed curve with other handle lengths before showing red.
 - Player-facing feedback for why a marker is red. It is debug-only by choice.
