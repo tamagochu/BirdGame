@@ -115,6 +115,12 @@ local function bindFlightActions()
 	configureButton(LAND_ACTION, "Land", LAND_BUTTON_POS)
 end
 
+-- Works in every state, so it stays bound for the whole session
+ContextActionService:BindActionAtPriority("BirdDebug", pressHandler(function()
+	Bird.debug = not Bird.debug
+	print("[Debug] " .. (Bird.debug and "on" or "off"))
+end), false, ACTION_PRIORITY, Tuning.DEBUG_KEY)
+
 return {
 	inputState = inputState,
 	getSwingInput = getSwingInput,

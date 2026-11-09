@@ -6,6 +6,7 @@ local Tuning = {}
 Tuning.TOGGLE_KEY = Enum.KeyCode.F
 Tuning.FREELOOK_KEY = Enum.KeyCode.C -- hold to look around without steering the bird
 Tuning.LAND_KEY = Enum.KeyCode.Q     -- lands while flying and hops on the ground; unlike TOGGLE_KEY it never takes off
+Tuning.DEBUG_KEY = Enum.KeyCode.Zero -- turns the debug output on and off (Output messages and the state: line on the HUD)
 
 -- Speed
 Tuning.CRUISE_SPEED = 40      -- normal glide speed
@@ -86,7 +87,6 @@ Land.SPOT_LIFT = 3             -- the standing-spot ray starts this far above th
 Land.SPOT_DROP = 30            -- ...and looks this far below it
 Land.MARKER_COLOR = Color3.fromRGB(90, 220, 110)        -- the bird can reach this spot
 Land.MARKER_BLOCKED_COLOR = Color3.fromRGB(230, 80, 70) -- landable surface, but no valid approach curve
-Land.DEBUG = true              -- prints (stand offset, Land presses); set to false when done testing
 
 -- Landing approach (the bezier curve flown after pressing Land)
 -- The curve is a cubic bezier: P0 = bird, P1 = P0 + current heading, P2 = P3 - final approach direction,

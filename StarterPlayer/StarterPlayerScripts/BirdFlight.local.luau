@@ -350,8 +350,12 @@ end
 
 -- Hops to the target in aim if it is reachable
 local function startHop()
-	local hopPlan = Bird.landTarget and buildLandingPlan(Bird.landTarget)
-	if not hopPlan then return end
+	if not Bird.landTarget then return end
+	local hopPlan, reason = buildLandingPlan(Bird.landTarget)
+	if not hopPlan then
+		if Bird.debug then print("[Land] can't hop here: " .. tostring(reason)) end
+		return
+	end
 	Bird.setState(State.Takeoff) -- sets up the movers and flight controls
 	Bird.currentDir = hopPlan.startDir
 	Bird.orient = CFrame.lookAt(Vector3.zero, Bird.currentDir)
@@ -391,11 +395,22 @@ end)
 -- Character lifecycle
 --------------------------------------------------------------------------------
 
+-- Roblox's default character sounds script adds a looping "Running" sound to the root part
+local function muteRunningSound(instance)
+	if instance:IsA("Sound") and instance.Name == "Running" then
+		instance.Volume = 0
+	end
+end
+
 local function onCharacterAdded(character)
 	Bird.setState(State.Grounded) -- cleans up whatever state the old character was in
 	Bird.humanoid = character:WaitForChild("Humanoid")
 	Bird.root = character:WaitForChild("HumanoidRootPart")
 	setRayFilters(character)
+	for _, child in Bird.root:GetChildren() do
+		muteRunningSound(child)
+	end
+	Bird.root.ChildAdded:Connect(muteRunningSound) -- the sound may be added after this runs
 	BirdLanding.resetStandOffset() -- re-measured for the new character
 	BirdLanding.resetPerch()
 	Bird.humanoid.Died:Connect(function()

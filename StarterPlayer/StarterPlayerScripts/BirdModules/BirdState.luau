@@ -30,6 +30,7 @@ local Bird = {
 	loopCooldownUntil = 0,
 	landTarget = nil,                          -- current landing target {hitPos, spot, normal, rootPos, plan}, or nil
 	approachPlan = nil,                        -- the bezier curve being flown during Approaching
+	debug = false,                             -- debug output on or off (Tuning.DEBUG_KEY toggles it)
 
 	setState = nil,
 	requestTakeoff = nil,

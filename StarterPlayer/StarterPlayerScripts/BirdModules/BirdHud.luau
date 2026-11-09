@@ -37,9 +37,9 @@ local HUD_LINES = {
 		if not Bird.landTarget then return "target: -" end
 		return string.format("target: %d", math.floor((Bird.landTarget.rootPos - Bird.root.Position).Magnitude + 0.5))
 	end,
-	-- Debug: shows the current state (comment out to hide)
+	-- Debug: shows the current state while debug output is on
 	function()
-		return "state: " .. Bird.state
+		return Bird.debug and "state: " .. Bird.state or ""
 	end,
 }
 

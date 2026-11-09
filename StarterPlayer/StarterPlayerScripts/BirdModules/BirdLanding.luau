@@ -78,7 +78,7 @@ local function tryMeasureStandOffset()
 	local hit = workspace:Raycast(Bird.root.Position, Vector3.new(0, -20, 0), rayParams)
 	if hit then
 		standOffset = Bird.root.Position.Y - hit.Position.Y
-		if Land.DEBUG then print(string.format("[Land] stand offset measured: %.2f studs", standOffset)) end
+		if Bird.debug then print(string.format("[Land] stand offset measured: %.2f studs", standOffset)) end
 	end
 end
 
@@ -185,7 +185,7 @@ end
 --   * it arrives on a shallow descent (Land.APPROACH_PITCH) pointing the way the bird travels over
 --     the ground, so the last stretch is a smooth glide-in instead of a dive
 -- The curve is sampled into an arc-length table so the bird can move along it at a given speed.
--- buildLandingPlan returns nil when the curve is not flyable: target too close, too far behind the
+-- buildLandingPlan returns nil and a short reason when the curve is not flyable: target too close, too far behind the
 -- bird, a turn tighter than Land.MAX_TURN_RATE at the current speed, or the path is blocked.
 -- Close targets in front of the nose are exempt from the distance and turn-rate limits.
 --------------------------------------------------------------------------------
@@ -233,8 +233,8 @@ local function buildLandingPlan(target)
 	local startSpeed = isHop and Tuning.TAKEOFF_START_SPEED or Bird.speed
 
 	local inFront = startDir:Dot(offset.Unit) >= math.cos(Land.FRONT_ANGLE)
-	if dist < ((isHop or inFront) and Land.FRONT_MIN_DISTANCE or Land.MIN_DISTANCE) then return nil end
-	if not isHop and startDir:Dot(offset.Unit) < math.cos(Land.MAX_TURN_ANGLE) then return nil end
+	if dist < ((isHop or inFront) and Land.FRONT_MIN_DISTANCE or Land.MIN_DISTANCE) then return nil, "Too close" end
+	if not isHop and startDir:Dot(offset.Unit) < math.cos(Land.MAX_TURN_ANGLE) then return nil, "Behind you" end
 	local checkTurnRate = not isHop and not (inFront and dist < Land.FRONT_RANGE)
 
 	-- Final approach: travel over the ground in the direction from the bird toward the spot, descending
@@ -270,9 +270,9 @@ local function buildLandingPlan(target)
 		local segLen = step.Magnitude
 		if segLen > 1e-3 then
 			-- Anything solid between two samples blocks the path (the bird's own character is filtered out)
-			if workspace:Spherecast(prevPos, pathRadius, step, rayParams) then return nil end
+			if workspace:Spherecast(prevPos, pathRadius, step, rayParams) then return nil, "Blocked" end
 			local turnRate = math.acos(math.clamp(prevTan:Dot(tan), -1, 1)) / segLen * planSpeed
-			if checkTurnRate and turnRate > Land.MAX_TURN_RATE then return nil end
+			if checkTurnRate and turnRate > Land.MAX_TURN_RATE then return nil, "Turn too sharp" end
 		end
 		plan.total += segLen
 		plan.cum[i + 1] = plan.total
@@ -317,7 +317,7 @@ local function updateTarget()
 	nextTargetTime = now + 1 / (IN_FLIGHT[Bird.state] and Land.TARGET_HZ or Land.GROUND_TARGET_HZ)
 	local target = scanForTarget()
 	if target then
-		target.plan = buildLandingPlan(target) -- nil = red marker, Land does nothing
+		target.plan = buildLandingPlan(target) -- no plan = red marker, Land does nothing
 	end
 	setTarget(target)
 end
@@ -332,12 +332,12 @@ function Bird.requestLanding()
 	if not targetingActive() or not Bird.landTarget then return end
 
 	-- Re-plan from where the bird is right now (the cached plan is up to 1/Land.TARGET_HZ old)
-	local plan = buildLandingPlan(Bird.landTarget)
+	local plan, reason = buildLandingPlan(Bird.landTarget)
 	if not plan then
-		if Land.DEBUG then print("[Land] pressed, but no valid approach curve to this target") end
+		if Bird.debug then print("[Land] can't land here: " .. tostring(reason)) end
 		return
 	end
-	if Land.DEBUG then
+	if Bird.debug then
 		print(string.format("[Land] approach started: %.0f studs of curve to a spot %.0f studs away",
 			plan.total, (Bird.landTarget.rootPos - Bird.root.Position).Magnitude))
 	end
