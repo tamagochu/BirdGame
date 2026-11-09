@@ -27,6 +27,7 @@ A Roblox flying bird that feels like a War Thunder plane with mouse aim, but is 
 | File | Contents |
 |---|---|
 | `BirdFlight.local.luau` | Entry point: state machine, physics movers, approach flying, character lifecycle, muting the default running sound |
+| `DayNightCycle.local.luau` | Moves `Lighting.ClockTime` from the server's clock, so all players share the time of day |
 | `BirdModules/BirdTuning.luau` | Every setting and key. Landing settings are in the `Land` table |
 | `BirdModules/BirdState.luau` | Shared mutable data (`Bird.state`, `Bird.speed`, `Bird.root`, `Bird.debug`...) and `setState` / `request*` slots |
 | `BirdModules/BirdMath.luau` | Pure math helpers (`lerp`, `damp`, `smoothstep`...) |
