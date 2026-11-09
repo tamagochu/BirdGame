@@ -166,20 +166,3 @@ Next:
 5. **Approaching state:** follow the curve with the speed profile (riskiest step, test before polish). It should arrive without orbiting or overshooting. Then flare (nose-up pitch blend only) and upright placement at the measured standing offset, then Grounded. Check that the takeoff control works again.
 6. **Cancel, hop and edge cases:** cancel mid-approach (always back to Gliding), the hop from a perch, `LAND_MIN_AIR_TIME`, die mid-approach, Land in Looping, unlandable surfaces, thin branches, blocked paths. Then update `keepinmind.md` and this file.
 7. **Polish (later):** wing animation (use the hook), sound, marker styling, retrying with other handle lengths, branch facing.
-
-Work in checkpoints, with a short manual test list after each one before moving on.
-
-**Optional: Python simulation first.** A simulation of the curve, the feasibility check and the speed profile, with random start positions, headings, speeds (including the slow takeoff speed) and targets, can catch orbiting or overshoot before it reaches Studio.
-
-## Manual test list (once built)
-
-1. Aim at a grass patch from far away and press Land. It follows the curve, slows, flares and sets down. Fly works again afterwards.
-2. Aim at a rock or snow patch, or an untagged part. No marker, and pressing Land does nothing.
-3. Aim slightly off a thin branch. Aim-snap picks it. The bird lands on top, facing along the approach.
-4. Aim at a valid perch right next to you, to the side or behind. The marker is red and says "Too close". Aim at a far one while boosting, with the same result as "Too fast" until you slow down.
-5. Press the button again mid-approach. It cancels to Gliding, keeping speed and direction, with no jerk.
-6. Press the button while Looping: it is ignored. Press it in the first 0.3 s of Takeoff: ignored. After that, in Takeoff with a nearby perch targeted: the hop starts.
-6b. Hop from a perch to a close perch. It either lands or reads "Too close" (tune in Studio). Double-tap F: no instant takeoff and landing.
-7. Die during Approaching. Respawn is grounded with Fly working.
-8. Aim at a perch just beyond `LAND_TARGET_RANGE`. No marker, no landing.
-9. Land after boosting. The FOV eases back.
