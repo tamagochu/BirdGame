@@ -5,8 +5,10 @@
 
 local Lighting = game:GetService("Lighting")
 local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
-local DAY_LENGTH_MINUTES = 20 -- how long one full day lasts in real time
+-- How long one full day lasts in real time. Shared with the survival "Day N" counter
+local DAY_LENGTH_MINUTES = require(ReplicatedStorage:WaitForChild("SurvivalTuning")).DAY_LENGTH_MINUTES
 local HOURS_PER_SECOND = 24 / (DAY_LENGTH_MINUTES * 60)
 
 -- Sun rays through the day, as {hour, value}. Blends between entries; hours must be in order.

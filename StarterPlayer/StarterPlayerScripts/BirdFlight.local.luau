@@ -13,7 +13,7 @@
 --
 -- This script runs the state machine and the physics movers. The rest is in the BirdModules folder:
 --   BirdTuning (all settings), BirdState (shared data), BirdMath, BirdInput, BirdSteering,
---   BirdLanding, BirdHud.
+--   BirdLanding, BirdHud, BirdSurvival.
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -27,6 +27,9 @@ local BirdInput = require(Modules:WaitForChild("BirdInput"))
 local BirdSteering = require(Modules:WaitForChild("BirdSteering"))
 local BirdLanding = require(Modules:WaitForChild("BirdLanding"))
 require(Modules:WaitForChild("BirdHud"))
+-- Food, water and rest: state reports, forage, survival HUD. Loaded in the background because it waits for
+-- the server's remotes; if the Survival script is broken, flying still works
+task.spawn(require, Modules:WaitForChild("BirdSurvival"))
 
 local player = Players.LocalPlayer
 local camera = workspace.CurrentCamera

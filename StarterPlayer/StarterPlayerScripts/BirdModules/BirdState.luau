@@ -36,6 +36,8 @@ local Bird = {
 	requestTakeoff = nil,
 	requestHop = nil,
 	requestLanding = nil,
+	requestForage = nil,      -- filled in by BirdSurvival; called with true on key down, false on key up
+	requestDebugDrain = nil,  -- filled in by BirdSurvival
 }
 
 function Bird.stateTime() -- seconds spent in the current state

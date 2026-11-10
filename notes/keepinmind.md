@@ -19,6 +19,7 @@ A Roblox flying bird that feels like a War Thunder plane with mouse aim, but is 
 - A scope can have at most **200 local variables**. Exceeding it stops the script from compiling. This is why settings live in tables.
 - A ModuleScript must **return exactly one value**, even if nothing uses it. A missing `return` stops every script that requires it.
 - Spherecast ignores anything the sphere already overlaps where the cast starts.
+- Attributes set by a client never replicate to the server. Use a RemoteEvent (see `StateReport` in survival).
 
 ## Code layout
 
@@ -34,9 +35,24 @@ A Roblox flying bird that feels like a War Thunder plane with mouse aim, but is 
 | `BirdModules/BirdInput.luau` | All ContextActionService bindings and `inputState` |
 | `BirdModules/BirdSteering.luau` | Attitude, loops, target direction, speed model |
 | `BirdModules/BirdLanding.luau` | Targeting, marker, bezier curve, ground checks, perch edge guard |
-| `BirdModules/BirdHud.luau` | HUD. Add or remove entries in `HUD_LINES` |
+| `BirdModules/BirdHud.luau` | Debug HUD. Add or remove entries in `HUD_LINES` |
+| `BirdModules/BirdSurvival.luau` | Survival client: reports the flight state to the server, forage requests, survival HUD and prompt |
 
-`ServerScriptService/BirdSetup.legacy.luau` hides the default character and welds a clone of `ReplicatedStorage.BirdModel` to the root part. The model needs a PrimaryPart.
+`ServerScriptService/`
+
+| File | Contents |
+|---|---|
+| `BirdSetup.legacy.luau` | Hides the default character and welds a clone of `ReplicatedStorage.BirdModel` to the root part. The model needs a PrimaryPart |
+| `Survival.legacy.luau` | Food, water and rest meters, death, `FoodSource` bushes, checks forage requests. Creates `ReplicatedStorage.SurvivalRemotes` |
+
+`ReplicatedStorage/` (shared by server and client)
+
+| File | Contents |
+|---|---|
+| `SurvivalTuning.luau` | Every survival setting, plus the day length used by `DayNightCycle` |
+| `SurvivalShared.luau` | Range checks for bushes and water, used by both sides |
+
+`BirdModel` also lives in ReplicatedStorage but is not a script, so it isn't on disk.
 
 ## Controls
 
@@ -50,7 +66,9 @@ A Roblox flying bird that feels like a War Thunder plane with mouse aim, but is 
 | Boost | Shift / W | R2 | "Boost" |
 | Brake | Left Ctrl | L2 | "Brake" |
 | Free-look (hold) | C | R3 | "Look" |
+| Eat / drink (hold, ground only) | E | B | "Peck" |
 | Debug output on/off | 0 | | |
+| Set survival meters low (debug on, Studio only) | 9 | | |
 
 Debug output is off by default. It controls `[Land]` messages in Output and the whole HUD (speed, height, target, state).
 
