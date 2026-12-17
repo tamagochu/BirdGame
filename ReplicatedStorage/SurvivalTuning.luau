@@ -18,7 +18,17 @@ Tuning.REST_LASTS = 8 * 60     -- seconds of flying from full to empty. Rest doe
 Tuning.REST_REFILL_TIME = 90   -- seconds standing still on the ground from empty to full
 Tuning.REST_STILL_SPEED = 2    -- studs/s. Moving faster than this on the ground doesn't count as resting
 
-Tuning.TICK = 0.2              -- how often the server updates the meters, in seconds
+-- Screen effects for low meters (client only). They jump to MIN when the meter drops below the
+-- threshold, so the change is noticeable, then grow to MAX as the meter empties
+Tuning.BLUR_BELOW = 25         -- food or water below this blurs the screen
+Tuning.BLUR_MIN = 6            -- BlurEffect.Size just below the threshold
+Tuning.BLUR_MAX = 16           -- BlurEffect.Size when food or water is empty
+Tuning.DIM_BELOW = 25          -- rest below this dims the screen
+Tuning.DIM_MIN = 0.08          -- how much darker (ColorCorrection brightness) just below the threshold
+Tuning.DIM_MAX = 0.25          -- how much darker when rest is empty
+Tuning.SCREEN_EFFECT_SMOOTHING = 0.5 -- seconds; how gently the effects fade in and out
+
+Tuning.TICK = 0.2             -- how often the server updates the meters, in seconds
 
 -- What the death message says for each empty meter
 Tuning.DEATH_TEXT = {Food = "Starved", Water = "Dehydrated", Rest = "Exhausted"}

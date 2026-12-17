@@ -85,7 +85,8 @@ The aim is to play "get hungry, find something, eat it or die" as soon as possib
 - Water from terrain water.
 - Rest refills while standing still on the ground. No sleep pose and no night effect.
 - Forage (E / B / "Peck"), held for about 1.5 seconds.
-- A player HUD with three bars, a "Day N" counter and a prompt when something can be eaten or drunk.
+- A player HUD with three colour-only vertical bars in the bottom left and a prompt when something can be eaten or drunk. "Day N" is only in the debug HUD.
+- Low food or water blurs the screen, and low rest dims it a little (settings in `SurvivalTuning`).
 
 **Left out:** the food grid, hints, clusters, staggered refresh, weaker flight at low meters, night effects, sleeping, coins, children, predators.
 

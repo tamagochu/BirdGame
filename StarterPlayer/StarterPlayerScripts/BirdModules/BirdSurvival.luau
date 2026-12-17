@@ -1,7 +1,8 @@
 -- BirdSurvival: the client side of food, water and rest. It starts as soon as this module is required.
 -- - Reports the bird's flight state to the server (rest drains in flight, refills standing still).
 -- - Fills Bird.requestForage, which BirdInput calls when the forage key goes down or up.
--- - Draws the survival HUD: three bars, "Day N", the Eat/Drink prompt with a hold bar, and the death cause.
+-- - Draws the survival HUD: three bars, the Eat/Drink prompt with a hold bar, and the death cause.
+-- - Blurs the screen when food or water is low and dims it when rest is low. ("Day N" is in the debug HUD.)
 -- The server (ServerScriptService.Survival) owns the meters and decides every bite; this only shows them.
 
 local Players = game:GetService("Players")
@@ -56,34 +57,30 @@ local function makeLabel(parent, size, textSize)
 	return label
 end
 
-local BAR_ROW_HEIGHT = 22
+-- Meters: vertical bars side by side in the bottom left, filling from the bottom. Colour only, no titles
+local BAR_WIDTH = 14
+local BAR_HEIGHT = 110
+local BAR_GAP = 8
 local panel = Instance.new("Frame")
-panel.AnchorPoint = Vector2.new(0.5, 1)
-panel.Position = UDim2.new(0.5, 0, 1, -20)
-panel.Size = UDim2.fromOffset(260, 30 + #Tuning.METERS * BAR_ROW_HEIGHT)
+panel.AnchorPoint = Vector2.new(0, 1)
+panel.Position = UDim2.new(0, 24, 1, -70)
+panel.Size = UDim2.fromOffset(#Tuning.METERS * (BAR_WIDTH + BAR_GAP) - BAR_GAP, BAR_HEIGHT)
 panel.BackgroundTransparency = 1
 panel.Parent = gui
 
-local dayLabel = makeLabel(panel, UDim2.new(1, 0, 0, 26), 20)
-
 local fills = {} -- meter name -> the bar's fill frame
 for i, meter in Tuning.METERS do
-	local y = 30 + (i - 1) * BAR_ROW_HEIGHT
-
-	local name = makeLabel(panel, UDim2.fromOffset(60, 18), 14)
-	name.Position = UDim2.fromOffset(0, y)
-	name.TextXAlignment = Enum.TextXAlignment.Left
-	name.Text = meter
-
 	local back = Instance.new("Frame")
-	back.Position = UDim2.fromOffset(64, y + 3)
-	back.Size = UDim2.new(1, -64, 0, 12)
+	back.Position = UDim2.fromOffset((i - 1) * (BAR_WIDTH + BAR_GAP), 0)
+	back.Size = UDim2.fromOffset(BAR_WIDTH, BAR_HEIGHT)
 	back.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
 	back.BackgroundTransparency = 0.4
 	back.BorderSizePixel = 0
 	back.Parent = panel
 
 	local fill = Instance.new("Frame")
+	fill.AnchorPoint = Vector2.new(0, 1) -- grows up from the bottom
+	fill.Position = UDim2.fromScale(0, 1)
 	fill.Size = UDim2.fromScale(1, 1)
 	fill.BackgroundColor3 = METER_COLORS[meter]
 	fill.BorderSizePixel = 0
@@ -117,6 +114,28 @@ deathLabel.AnchorPoint = Vector2.new(0.5, 0.5)
 deathLabel.Position = UDim2.fromScale(0.5, 0.4)
 deathLabel.TextColor3 = LOW_COLOR
 deathLabel.Visible = false
+
+-- Screen effects for low meters. Made by this client in Lighting, so only this player sees them
+local Lighting = game:GetService("Lighting")
+
+local blur = Instance.new("BlurEffect")
+blur.Name = "SurvivalBlur"
+blur.Size = 0
+blur.Enabled = false
+blur.Parent = Lighting
+
+local dim = Instance.new("ColorCorrectionEffect")
+dim.Name = "SurvivalDim"
+dim.Brightness = 0
+dim.Enabled = false
+dim.Parent = Lighting
+
+-- Effect strength for a meter value: 0 at or above `below`, otherwise from minimum (just below) up to maximum (empty)
+local function effectStrength(value, below, minimum, maximum)
+	if value >= below then return 0 end
+	local t = math.clamp((below - value) / below, 0, 1)
+	return minimum + (maximum - minimum) * t
+end
 
 --------------------------------------------------------------------------------
 -- Foraging
@@ -190,24 +209,29 @@ local function forageKeyText()
 	return "E"
 end
 
-RunService.RenderStepped:Connect(function()
+RunService.RenderStepped:Connect(function(dt)
 	-- Flight state
 	if Bird.state ~= lastReportedState then
 		lastReportedState = Bird.state
 		stateReport:FireServer(Bird.state)
 	end
 
-	-- Bars and day
+	-- Bars
 	for meter, fill in fills do
 		local value = player:GetAttribute(meter) or Tuning.MAX
-		fill.Size = UDim2.fromScale(math.clamp(value / Tuning.MAX, 0, 1), 1)
+		fill.Size = UDim2.fromScale(1, math.clamp(value / Tuning.MAX, 0, 1))
 		fill.BackgroundColor3 = if value < Tuning.LOW then LOW_COLOR else METER_COLORS[meter]
 	end
-	local spawnTime = player:GetAttribute("SpawnTime")
-	if spawnTime then
-		local day = math.floor((workspace:GetServerTimeNow() - spawnTime) / (Tuning.DAY_LENGTH_MINUTES * 60)) + 1
-		dayLabel.Text = "Day " .. day
-	end
+
+	-- Screen effects: blurry when hungry or thirsty, dimmer when tired
+	local hungerOrThirst = math.min(player:GetAttribute("Food") or Tuning.MAX, player:GetAttribute("Water") or Tuning.MAX)
+	local targetBlur = effectStrength(hungerOrThirst, Tuning.BLUR_BELOW, Tuning.BLUR_MIN, Tuning.BLUR_MAX)
+	local targetDim = effectStrength(player:GetAttribute("Rest") or Tuning.MAX, Tuning.DIM_BELOW, Tuning.DIM_MIN, Tuning.DIM_MAX)
+	local blend = 1 - math.exp(-dt / Tuning.SCREEN_EFFECT_SMOOTHING)
+	blur.Size += (targetBlur - blur.Size) * blend
+	dim.Brightness += (-targetDim - dim.Brightness) * blend
+	blur.Enabled = blur.Size > 0.05
+	dim.Enabled = dim.Brightness < -0.002
 
 	-- Prompt
 	local now = os.clock()
